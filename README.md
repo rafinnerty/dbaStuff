@@ -20,7 +20,6 @@ Two principles run through all of it:
 | [`checker`](checker) | `Invoke-SqlEstateChecks_v2.ps1` | **(WIP)** Read-only estate-wide health check across a list of instances — configuration drift, backup/integrity currency, capacity risks — rolled up into a single self-contained HTML report. |
 | [`move-database-objects`](move-database-objects) | `shrinkDbObjects.ps1` | Relocates tables, heaps and indexes (including LOB data) onto a target filegroup, preserving constraints. Used to reclaim space after a shrink, or to move objects between filegroups safely. |
 | [`permissions`](permissions) | `sqlPermissions.ps1` | Exports instance-level role memberships and database-level permissions across a list of instances to a filtered, auto-width Excel workbook, then zips it. |
-| [`thin-clone`](thin-clone) | `SqlThinClone` module | **(v0.1)** Thin, writable database clones in seconds: one read-only image, many clones that store only their own changes, using VHDX differencing disks. Dry-run by default. |
 | [`troubleshooting`](troubleshooting) | `Troubleshooting_Guide.html` | Offline HTML incident runbook for triaging SQL Server under pressure — blocking, deadlocks, tempdb, high CPU, plan regressions, log growth, AG health. |
 
 ---
