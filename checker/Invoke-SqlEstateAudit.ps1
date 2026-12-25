@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Read-only SQL Server estate auditor. Surveys an estate of instances via dbatools,
@@ -7,8 +8,10 @@
 
 .DESCRIPTION
     Invoke-SqlEstateAudit is a read-only, dbatools-first estate health checker.
-    It never changes server state (no SET, no ALTER, no configuration changes) -
-    every check uses a Get-*/Test-*/Measure-* style dbatools or native cmdlet.
+    Default checks never change server state (no SET, no ALTER, no configuration
+    changes) - every check uses a Get-*/Test-*/Measure-* style dbatools or native
+    cmdlet. The optional -PreferDbatoolsPerfmon path is the exception: it creates
+    a Windows Data Collector Set on the target host, samples it, then removes it.
 
     Findings are graded High / Medium / Low / Informational and rolled into:
       - a flat CSV (one row per finding, easy to pivot/filter/diff run-to-run)
@@ -30,7 +33,9 @@
     falls back to parameter defaults rather than failing the run.
 
     Perfmon capture (-RunPerfmon) is opt-in and has three modes:
-      Quick    - a single point-in-time counter read per instance
+      Quick    - two counter samples per instance so rate counters
+                 (% Processor Time, Batch Requests/sec, Avg. Disk sec/Read, ...)
+                 are valid; a single first observation of a rate counter is 0
       Trend    - a short sampling window (default 90s @ 2s intervals)
       Extended - a longer sampling window (default 8 min @ 5s intervals)
     Capture uses native Get-Counter against the resolved computer name for
@@ -40,8 +45,9 @@
     family (genuine Windows Data Collector Sets) and only falls back to
     Get-Counter if that path is unavailable or errors - this is opt-in
     because dbatools' bundled Perfmon templates vary by module version and
-    creating/removing a Data Collector Set is a slightly heavier footprint
-    than an ad-hoc counter read.
+    creating/removing a Data Collector Set mutates target host state (the
+    collector set is created, started, stopped, then removed). Cleanup
+    failures are logged rather than swallowed.
 
 .NOTES
     File Name : Invoke-SqlEstateAudit.ps1
@@ -87,7 +93,14 @@
 .PARAMETER SqlCredential
     Optional SQL Server credential (PSCredential). If omitted, Windows
     Authentication is used (the default and recommended posture for a
-    read-only audit).
+    read-only audit). Passed through to instance connections, the optional
+    configuration database, and CMS registered-server lookup.
+
+.PARAMETER TrustServerCertificate
+    Switch. Passed to Connect-DbaInstance (and related dbatools calls) so
+    dbatools 2.x can connect to instances that present a self-signed or
+    otherwise untrusted TLS certificate. Leave unset when the instance
+    certificate is issued by a trusted authority.
 
 .PARAMETER ConfigSqlInstance
     Optional instance hosting the sqlChecker configuration database. When
@@ -179,7 +192,9 @@
 
 .PARAMETER PreferDbatoolsPerfmon
     Switch. Attempt dbatools' Get-DbaPfDataCollectorSet* Data Collector Set
-    workflow before falling back to native Get-Counter. See .DESCRIPTION.
+    workflow before falling back to native Get-Counter. Creating and removing
+    a Data Collector Set mutates target host state; cleanup errors are
+    surfaced. See .DESCRIPTION.
 
 .PARAMETER SkipRemediationScript
     Switch. Suppresses generation of RemediationScripts.sql. By default the
@@ -245,6 +260,9 @@ param(
 
     [Parameter()]
     [System.Management.Automation.PSCredential]$SqlCredential,
+
+    [Parameter()]
+    [switch]$TrustServerCertificate,
 
     [Parameter()]
     [string]$ConfigSqlInstance,
@@ -352,7 +370,9 @@ function Resolve-AuditInstanceList {
         [switch]$DiscoverInstances,
         [string]$DiscoveryDomain,
         [string]$DiscoveryIpRange,
-        [string[]]$ExcludeInstance
+        [string[]]$ExcludeInstance,
+        [System.Management.Automation.PSCredential]$SqlCredential,
+        [switch]$TrustServerCertificate
     )
 
     $collected = New-Object System.Collections.Generic.List[string]
@@ -387,6 +407,8 @@ function Resolve-AuditInstanceList {
             Write-AuditLog "Querying CMS '$CmsInstance' for registered servers..."
             $regParams = @{ SqlInstance = $CmsInstance }
             if ($CmsGroup) { $regParams['Group'] = $CmsGroup }
+            if ($SqlCredential) { $regParams['SqlCredential'] = $SqlCredential }
+            if ($TrustServerCertificate) { $regParams['TrustServerCertificate'] = $true }
             $regServers = Get-DbaRegServer @regParams -ErrorAction Stop
             foreach ($rs in $regServers) {
                 $name = $rs.ServerName
@@ -557,7 +579,9 @@ function Get-AuditConfig {
     param(
         [hashtable]$ParameterDefaults,
         [string]$ConfigSqlInstance,
-        [string]$ConfigDatabase
+        [string]$ConfigDatabase,
+        [System.Management.Automation.PSCredential]$SqlCredential,
+        [switch]$TrustServerCertificate
     )
 
     # Start from parameter defaults - the script is fully self-contained without a config DB.
@@ -576,26 +600,31 @@ function Get-AuditConfig {
 
     try {
         Write-AuditLog "Loading config overrides from $ConfigSqlInstance.$ConfigDatabase ..."
-        $checkRows = Invoke-DbaQuery -SqlInstance $ConfigSqlInstance -Database $ConfigDatabase -Query "SELECT CheckCode, IsEnabled, Severity FROM dbo.[Check]" -ErrorAction Stop
+        $configConn = @{ SqlInstance = $ConfigSqlInstance; ErrorAction = 'Stop' }
+        if ($SqlCredential) { $configConn['SqlCredential'] = $SqlCredential }
+        if ($TrustServerCertificate) { $configConn['TrustServerCertificate'] = $true }
+        $configServer = Connect-DbaInstance @configConn
+
+        $checkRows = Invoke-DbaQuery -SqlInstance $configServer -Database $ConfigDatabase -Query "SELECT CheckCode, IsEnabled, Severity FROM dbo.[Check]" -ErrorAction Stop
         foreach ($row in $checkRows) {
-            if ($row.IsEnabled -eq $false) { [void]$config.DisabledChecks.Add($row.CheckCode) }
+            if ($row.IsEnabled -eq $false) { [void]$config.DisabledChecks.Add([string]$row.CheckCode) }
             if ($row.Severity) { $config.SeverityOverride[$row.CheckCode] = $row.Severity }
         }
 
-        $backupRows = Invoke-DbaQuery -SqlInstance $ConfigSqlInstance -Database $ConfigDatabase -Query "SELECT BackupType, TimeBox, Limit FROM dbo.BackupThreshold" -ErrorAction Stop
+        $backupRows = Invoke-DbaQuery -SqlInstance $configServer -Database $ConfigDatabase -Query "SELECT BackupType, TimeBox, Limit FROM dbo.BackupThreshold" -ErrorAction Stop
         foreach ($row in $backupRows) {
             if ($row.BackupType -eq 'Full' -and $row.TimeBox -eq 'Day')    { $config.Thresholds['FullBackupMaxDays']  = [int]$row.Limit }
             if ($row.BackupType -eq 'Log'  -and $row.TimeBox -eq 'Minute') { $config.Thresholds['LogBackupMaxMinutes'] = [int]$row.Limit }
         }
 
-        $paramRows = Invoke-DbaQuery -SqlInstance $ConfigSqlInstance -Database $ConfigDatabase -Query "SELECT ParamName, ParamValue FROM dbo.CheckParameter" -ErrorAction Stop
+        $paramRows = Invoke-DbaQuery -SqlInstance $configServer -Database $ConfigDatabase -Query "SELECT ParamName, ParamValue FROM dbo.CheckParameter" -ErrorAction Stop
         foreach ($row in $paramRows) {
             if ($config.Thresholds.ContainsKey($row.ParamName)) {
                 $config.Thresholds[$row.ParamName] = $row.ParamValue
             }
         }
 
-        $exclusionRows = Invoke-DbaQuery -SqlInstance $ConfigSqlInstance -Database $ConfigDatabase -Query "SELECT CheckCode, SqlInstance, ObjectName FROM dbo.CheckExclusion" -ErrorAction Stop
+        $exclusionRows = Invoke-DbaQuery -SqlInstance $configServer -Database $ConfigDatabase -Query "SELECT CheckCode, SqlInstance, ObjectName FROM dbo.CheckExclusion" -ErrorAction Stop
         foreach ($row in $exclusionRows) { $config.Exclusions.Add($row) }
 
         $config.Source = "ConfigDb:$ConfigSqlInstance.$ConfigDatabase"
@@ -608,17 +637,54 @@ function Get-AuditConfig {
     return $config
 }
 
+function Test-AuditCheckDisabled {
+    # Exact CheckCode, family prefix (BUILD -> BUILD_UNSUPPORTED), plural family
+    # stems (BACKUPS -> BACKUP_FULL_STALE), and category names (Backups).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Config,
+        [Parameter(Mandatory)] [string]$CheckCode,
+        [string]$Category = ''
+    )
+    if (-not $Config -or -not $Config.DisabledChecks -or $Config.DisabledChecks.Count -eq 0) { return $false }
+
+    foreach ($disabled in $Config.DisabledChecks) {
+        if ([string]::IsNullOrWhiteSpace($disabled)) { continue }
+        $d = $disabled.Trim()
+        if ($CheckCode -eq $d) { return $true }
+        if ($Category -and ($Category -eq $d)) { return $true }
+        if ($CheckCode.StartsWith($d + '_', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($d.Length -gt 2 -and $d.EndsWith('S', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $stem = $d.Substring(0, $d.Length - 1)
+            if ($CheckCode.StartsWith($stem + '_', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        switch -Regex ($d) {
+            '^(?i)AGENTJOBS$' { if ($CheckCode -like 'AGENT_JOB_*') { return $true } }
+            '^(?i)DISKSPACE$' { if ($CheckCode -like 'DISK_SPACE_*') { return $true } }
+            '^(?i)LOGSHIPPING$' { if ($CheckCode -like 'HADR_LOGSHIP*') { return $true } }
+            '^(?i)AVAILABILITYGROUPS$' { if ($CheckCode -like 'HADR_AG_*') { return $true } }
+            '^(?i)SERVICES$' { if ($CheckCode -like 'SVC_*') { return $true } }
+            '^(?i)QUERYSTORE$' { if ($CheckCode -like 'QDS_*') { return $true } }
+            '^(?i)DBFLAGS$' { if ($CheckCode -like 'DB_TRUSTWORTHY' -or $CheckCode -like 'DB_COMPAT_*' -or $CheckCode -like 'DB_AUTO*' -or $CheckCode -like 'DB_PAGEVERIFY' -or $CheckCode -like 'DB_OWNER_*') { return $true } }
+            '^(?i)DBSTATE$' { if ($CheckCode -like 'DB_STATE_*' -or $CheckCode -like 'DB_STANDBY' -or $CheckCode -like 'DB_RESTORING' -or $CheckCode -like 'DB_READONLY') { return $true } }
+            '^(?i)SEC_LOGINS$' { if ($CheckCode -like 'SEC_SA_*' -or $CheckCode -like 'SEC_BUILTIN_*') { return $true } }
+        }
+    }
+    return $false
+}
+
 function Test-AuditExcluded {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] $Config,
         [Parameter(Mandatory)] [string]$CheckCode,
         [Parameter(Mandatory)] [string]$SqlInstance,
-        [string]$ObjectName = ''
+        [string]$ObjectName = '',
+        [string]$Category = ''
     )
-    if ($Config.DisabledChecks.Contains($CheckCode)) { return $true }
+    if (Test-AuditCheckDisabled -Config $Config -CheckCode $CheckCode -Category $Category) { return $true }
     foreach ($ex in $Config.Exclusions) {
-        $codeMatch = (-not $ex.CheckCode) -or ($ex.CheckCode -eq $CheckCode)
+        $codeMatch = (-not $ex.CheckCode) -or ($ex.CheckCode -eq $CheckCode) -or (Test-AuditCheckDisabled -Config @{ DisabledChecks = @($ex.CheckCode) } -CheckCode $CheckCode -Category $Category)
         $instMatch = (-not $ex.SqlInstance) -or ($SqlInstance -like $ex.SqlInstance)
         $objMatch  = (-not $ex.ObjectName) -or ($ObjectName -like $ex.ObjectName)
         if ($codeMatch -and $instMatch -and $objMatch) { return $true }
@@ -632,6 +698,9 @@ function Test-AuditExcluded {
 
 $Script:Findings = New-Object System.Collections.Generic.List[object]
 $Script:CollectionIssues = New-Object System.Collections.Generic.List[object]
+$Script:SaLoginByInstance = @{}
+$script:AuditConfig = $null
+$script:CurrentSaLoginName = 'sa'
 
 function Add-Finding {
     [CmdletBinding()]
@@ -643,10 +712,12 @@ function Add-Finding {
         [Parameter(Mandatory)] [string]$CheckName,
         [string]$ObjectName = '',
         [Parameter(Mandatory)] [string]$Detail,
-        [hashtable]$Config
+        [hashtable]$Config,
+        [string]$DatabaseName = '',
+        [string]$FileName = ''
     )
 
-    if ($Config -and (Test-AuditExcluded -Config $Config -CheckCode $CheckCode -SqlInstance $SqlInstance -ObjectName $ObjectName)) {
+    if ($Config -and (Test-AuditExcluded -Config $Config -CheckCode $CheckCode -SqlInstance $SqlInstance -ObjectName $ObjectName -Category $Category)) {
         return
     }
 
@@ -665,6 +736,8 @@ function Add-Finding {
         ObjectName     = $ObjectName
         Detail         = $Detail
         Recommendation = $recommendation
+        DatabaseName   = $DatabaseName
+        FileName       = $FileName
         CapturedAt     = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     })
 }
@@ -724,14 +797,28 @@ function Invoke-AuditCheck {
     param(
         [Parameter(Mandatory)] [string]$SqlInstance,
         [Parameter(Mandatory)] [string]$CheckCode,
-        [Parameter(Mandatory)] [scriptblock]$ScriptBlock
+        [Parameter(Mandatory)] [scriptblock]$ScriptBlock,
+        [hashtable]$Config
     )
+    if (-not $Config) { $Config = $script:AuditConfig }
+    if ($Config -and (Test-AuditCheckDisabled -Config $Config -CheckCode $CheckCode)) {
+        return
+    }
     try {
         & $ScriptBlock
     }
     catch {
         Add-CollectionIssue -SqlInstance $SqlInstance -CheckCode $CheckCode -ErrorMessage $_.Exception.Message
     }
+}
+
+function Get-SaLoginName {
+    param([string]$SqlInstance)
+    if ($SqlInstance -and $Script:SaLoginByInstance.ContainsKey($SqlInstance)) {
+        return $Script:SaLoginByInstance[$SqlInstance]
+    }
+    if ($script:CurrentSaLoginName) { return $script:CurrentSaLoginName }
+    return 'sa'
 }
 
 #endregion
@@ -744,8 +831,7 @@ function Invoke-InstanceLevelChecks {
         [Parameter(Mandatory)] [string]$SqlInstance,
         [Parameter(Mandatory)] $ServerObject,
         [Parameter(Mandatory)] [hashtable]$Thresholds,
-        [Parameter(Mandatory)] [hashtable]$Config,
-        [System.Management.Automation.PSCredential]$SqlCredential
+        [Parameter(Mandatory)] [hashtable]$Config
     )
 
     Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'BUILD' -ScriptBlock {
@@ -879,7 +965,20 @@ function Invoke-InstanceLevelChecks {
     }
 
     Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'TEMPDB_FILES' -ScriptBlock {
-        $cpuCount = (Get-DbaComputerSystem -ComputerName $ServerObject.ComputerName -ErrorAction SilentlyContinue).NumberLogicalProcessors
+        $cpuCount = $null
+        try {
+            $cpuCount = (Get-DbaComputerSystem -ComputerName $ServerObject.ComputerName -ErrorAction Stop).NumberLogicalProcessors
+        }
+        catch {
+            Add-CollectionIssue -SqlInstance $SqlInstance -CheckCode 'TEMPDB_FILES' -ErrorMessage "Get-DbaComputerSystem failed: $($_.Exception.Message)"
+            try {
+                $schedFallback = Invoke-DbaQuery -SqlInstance $ServerObject -Query "SELECT COUNT(*) AS [total] FROM sys.dm_os_schedulers WHERE [scheduler_id] < 1000;" -ErrorAction Stop
+                if ($schedFallback) { $cpuCount = [int]$schedFallback.total }
+            }
+            catch {
+                Add-CollectionIssue -SqlInstance $SqlInstance -CheckCode 'TEMPDB_FILES' -ErrorMessage "Scheduler fallback for CPU count failed: $($_.Exception.Message)"
+            }
+        }
         $tempdbFiles = Get-DbaDbFile -SqlInstance $ServerObject -Database tempdb -ErrorAction Stop | Where-Object { $_.TypeDescription -eq 'ROWS' }
         if ($cpuCount -and $tempdbFiles) {
             $recommended = [Math]::Min($cpuCount, 8)
@@ -952,7 +1051,8 @@ WHERE OBJECTPROPERTY([object_id], 'ExecIsStartUp') = 1 AND [name] <> 'sp_ssis_st
             $memberName = if ($m.PSObject.Properties.Name -contains 'Name' -and $m.Name) { [string]$m.Name }
                           elseif ($m.PSObject.Properties.Name -contains 'Login') { [string]$m.Login }
                           else { [string]$m }
-            if ($memberName -eq 'sa' -or $memberName -like 'NT SERVICE\*') { continue }
+            $saLoginName = Get-SaLoginName -SqlInstance $SqlInstance
+            if ($memberName -eq $saLoginName -or $memberName -eq 'sa' -or $memberName -like 'NT SERVICE\*') { continue }
             $roleName = if ($m.PSObject.Properties.Name -contains 'Role' -and $m.Role) { [string]$m.Role } else { 'sysadmin/securityadmin' }
             Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'SEC_SYSADMIN_MEMBER' -Category 'Security' -Severity 'Medium' `
                 -CheckName 'Elevated server role member' -ObjectName $memberName -Detail "'$memberName' is a member of the $roleName fixed server role - verify this is required and documented."
@@ -960,7 +1060,7 @@ WHERE OBJECTPROPERTY([object_id], 'ExecIsStartUp') = 1 AND [name] <> 'sp_ssis_st
         }
         if ($flagged -eq 0) {
             Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'SEC_SYSADMIN' -Category 'Security' -Severity 'OK' `
-                -CheckName 'Elevated server role membership' -Detail "sysadmin/securityadmin membership is limited to sa and NT SERVICE accounts (or exclusions)."
+                -CheckName 'Elevated server role membership' -Detail "sysadmin/securityadmin membership is limited to the built-in sa principal (principal_id 1) and NT SERVICE accounts (or exclusions)."
         }
     }
 
@@ -1075,13 +1175,37 @@ function Invoke-DatabaseLevelChecks {
 
     $databases = Get-DbaDatabase -SqlInstance $ServerObject -ErrorAction Stop
     $onlineDatabases = $databases | Where-Object { $_.Status -eq 'Normal' }
+    $dbByName = @{}
+    foreach ($d in $databases) { $dbByName[$d.Name] = $d }
+
+    $masterFiles = $null
+    try {
+        $masterFiles = @(Invoke-DbaQuery -SqlInstance $ServerObject -Query @"
+SELECT DB_NAME([database_id]) AS [DatabaseName], [name] AS [FileName], [type],
+       CAST([is_percent_growth] AS int) AS [IsPercentGrowth]
+FROM sys.master_files WITH (NOLOCK)
+WHERE [type] IN (0, 1);
+"@ -ErrorAction Stop)
+    }
+    catch {
+        Add-CollectionIssue -SqlInstance $SqlInstance -CheckCode 'DBFILEGROWTH' -ErrorMessage "sys.master_files query failed: $($_.Exception.Message)"
+    }
 
     # --- Backups ---
     Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'BACKUPS' -ScriptBlock {
-        $backupInfo = Get-DbaLastBackup -SqlInstance $ServerObject -ErrorAction Stop
+        $backupInfo = Get-DbaLastBackup -SqlInstance $ServerObject -ExcludeReplica -ErrorAction Stop
         $now = Get-Date
         foreach ($b in $backupInfo) {
             if ($b.Database -eq 'tempdb') { continue }
+            $dbMeta = $dbByName[$b.Database]
+            if ($dbMeta) {
+                $isSnapshot = $false
+                if ($dbMeta.PSObject.Properties.Name -contains 'IsDatabaseSnapshot') { $isSnapshot = [bool]$dbMeta.IsDatabaseSnapshot }
+                elseif ($dbMeta.PSObject.Properties.Name -contains 'DatabaseSnapshot') { $isSnapshot = [bool]$dbMeta.DatabaseSnapshot }
+                if ($isSnapshot) { continue }
+                if ($dbMeta.Status -match 'Restoring' -or $dbMeta.IsStandby -or $dbMeta.Status -match 'Standby') { continue }
+                if ($dbMeta.PSObject.Properties.Name -contains 'IsAccessible' -and -not $dbMeta.IsAccessible) { continue }
+            }
             # Per-database isolation: one malformed row (e.g. a DBNull date on an
             # OFFLINE/RESTORING database) must log its own collection issue, not
             # abort the loop and silently leave the rest of the estate unevaluated.
@@ -1239,9 +1363,10 @@ function Invoke-DatabaseLevelChecks {
                     -CheckName 'Page verify not CHECKSUM' -ObjectName $dbName -Detail "PAGE_VERIFY is set to '$($db.PageVerify)' instead of CHECKSUM."
                 $issue = $true
             }
-            if ($db.Owner -and $db.Owner -ne 'sa') {
+            $saLoginName = Get-SaLoginName -SqlInstance $SqlInstance
+            if ($db.Owner -and $db.Owner -ne $saLoginName) {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'DB_OWNER_NOT_SA' -Category 'Configuration' -Severity 'Low' `
-                    -CheckName 'Database owner not sa' -ObjectName $dbName -Detail "Database owner is '$($db.Owner)' rather than sa."
+                    -CheckName 'Database owner not sa' -ObjectName $dbName -Detail "Database owner is '$($db.Owner)' rather than the built-in sa principal ('$saLoginName')."
                 $issue = $true
             }
             if (-not $issue) {
@@ -1251,10 +1376,18 @@ function Invoke-DatabaseLevelChecks {
         }
 
         Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'DBFILEGROWTH' -ScriptBlock {
-            $files = Get-DbaDbFile -SqlInstance $ServerObject -Database $dbName -ErrorAction Stop
-            # @() wrap: a single matching file otherwise comes back as a scalar
-            # whose .Count resolves to nothing, rendering " file(s)" in the report.
-            $pctGrowth = @($files | Where-Object { $_.GrowthType -eq 'Percent' })
+            # Prefer the instance-wide sys.master_files snapshot fetched once above.
+            # Fall back to Get-DbaDbFile only if that snapshot could not be collected.
+            if ($null -ne $masterFiles) {
+                $files = @($masterFiles | Where-Object { $_.DatabaseName -eq $dbName })
+                $pctGrowth = @($files | Where-Object { [int]$_.IsPercentGrowth -eq 1 })
+            }
+            else {
+                $files = Get-DbaDbFile -SqlInstance $ServerObject -Database $dbName -ErrorAction Stop
+                # @() wrap: a single matching file otherwise comes back as a scalar
+                # whose .Count resolves to nothing, rendering " file(s)" in the report.
+                $pctGrowth = @($files | Where-Object { $_.GrowthType -eq 'Percent' })
+            }
             if ($pctGrowth.Count -gt 0) {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'DB_PERCENT_GROWTH' -Category 'Configuration' -Severity 'Low' `
                     -CheckName 'File autogrowth set to percent' -ObjectName $dbName -Detail "$($pctGrowth.Count) file(s) use percentage autogrowth rather than a fixed MB amount."
@@ -1326,7 +1459,8 @@ function Invoke-DatabaseLevelChecks {
             $orphans = Get-DbaDbOrphanUser -SqlInstance $ServerObject -Database $dbName -ErrorAction Stop
             foreach ($o in $orphans) {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'DB_ORPHANED_USER' -Category 'Security' -Severity 'Low' `
-                    -CheckName 'Orphaned database user' -ObjectName "$dbName.$($o.User)" -Detail "User '$($o.User)' has no matching server login (SID mismatch or missing login)."
+                    -CheckName 'Orphaned database user' -ObjectName $o.User -DatabaseName $dbName `
+                    -Detail "Database '$dbName': user '$($o.User)' has no matching server login (SID mismatch or missing login)."
             }
             if (-not $orphans -or $orphans.Count -eq 0) {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'ORPHANUSERS' -Category 'Security' -Severity 'OK' `
@@ -1381,15 +1515,16 @@ function Invoke-AgentJobChecks {
                     -CheckName 'Agent job has no schedule' -ObjectName $job.Name -Detail "Job is enabled but has no attached schedule - confirm this is alert/manually triggered by design."
                 $issue = $true
             }
-            if ($job.OwnerLoginName -and $job.OwnerLoginName -ne 'sa') {
+            $saLoginName = Get-SaLoginName -SqlInstance $SqlInstance
+            if ($job.OwnerLoginName -and $job.OwnerLoginName -ne $saLoginName) {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'AGENT_JOB_NO_OWNER' -Category 'Agent' -Severity 'Low' `
-                    -CheckName 'Agent job not owned by sa' -ObjectName $job.Name -Detail "Job owner is '$($job.OwnerLoginName)' rather than sa."
+                    -CheckName 'Agent job not owned by sa' -ObjectName $job.Name -Detail "Job owner is '$($job.OwnerLoginName)' rather than the built-in sa principal ('$saLoginName')."
                 $issue = $true
             }
             $emailLevel = [string]$job.EmailLevel
-            if ($emailLevel -in @('Never', '')) {
+            if ($emailLevel -notin @('OnFailure', 'Always')) {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'AGENT_JOB_NO_NOTIFY' -Category 'Agent' -Severity 'Low' `
-                    -CheckName 'Agent job has no failure notification' -ObjectName $job.Name -Detail "No operator email notification configured on failure."
+                    -CheckName 'Agent job has no failure notification' -ObjectName $job.Name -Detail "EmailLevel is '$emailLevel' - failure notification requires OnFailure or Always."
                 $issue = $true
             }
             if (-not $issue) {
@@ -1400,17 +1535,42 @@ function Invoke-AgentJobChecks {
     }
 
     Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'AGENTJOBS_RUNNING' -ScriptBlock {
-        $running = Get-DbaRunningJob -SqlInstance $ServerObject -ErrorAction SilentlyContinue
+        # Get-DbaRunningJob returns SMO Job objects: the name property is Name
+        # (not JobName) and there is no ElapsedTime. Elapsed time comes from
+        # msdb.dbo.sysjobactivity.start_execution_date for the current session.
+        $running = @(Get-DbaRunningJob -SqlInstance $ServerObject -ErrorAction Stop)
+        if ($running.Count -eq 0) { return }
+
+        $activity = @(Invoke-DbaQuery -SqlInstance $ServerObject -Query @"
+SELECT [j].[name] AS [JobName],
+       [ja].[start_execution_date] AS [StartExecutionDate],
+       DATEDIFF(SECOND, [ja].[start_execution_date], GETDATE()) AS [ElapsedSeconds]
+FROM msdb.dbo.sysjobactivity [ja] WITH (NOLOCK)
+INNER JOIN msdb.dbo.sysjobs [j] WITH (NOLOCK) ON [j].[job_id] = [ja].[job_id]
+WHERE [ja].[session_id] = (SELECT MAX([session_id]) FROM msdb.dbo.syssessions)
+  AND [ja].[start_execution_date] IS NOT NULL
+  AND [ja].[stop_execution_date] IS NULL;
+"@ -ErrorAction Stop)
+        $activityByName = @{}
+        foreach ($row in $activity) { $activityByName[[string]$row.JobName] = $row }
+
         foreach ($r in $running) {
+            $jobName = if ($r.PSObject.Properties.Name -contains 'Name' -and $r.Name) { [string]$r.Name }
+                       elseif ($r.PSObject.Properties.Name -contains 'JobName' -and $r.JobName) { [string]$r.JobName }
+                       else { [string]$r }
             $elapsedSeconds = $null
-            if ($r.PSObject.Properties.Name -contains 'ElapsedTime' -and $r.ElapsedTime) {
+            if ($activityByName.ContainsKey($jobName) -and $null -ne $activityByName[$jobName].ElapsedSeconds) {
+                $elapsedSeconds = [int]$activityByName[$jobName].ElapsedSeconds
+            }
+            elseif ($r.PSObject.Properties.Name -contains 'ElapsedTime' -and $r.ElapsedTime) {
                 $elapsedSeconds = $r.ElapsedTime.TotalSeconds
             }
             if (-not $elapsedSeconds) { continue }
 
-            $history = Get-DbaAgentJobHistory -SqlInstance $ServerObject -Job $r.JobName -ErrorAction SilentlyContinue |
+            $history = @(Get-DbaAgentJobHistory -SqlInstance $ServerObject -Job $jobName -ErrorAction Stop |
                 Where-Object { $_.Status -eq 'Succeeded' -and $_.StepId -eq 0 } |
-                Select-Object -First 10
+                Sort-Object RunDate -Descending |
+                Select-Object -First 10)
             $avgSeconds = 0
             if ($history) {
                 $durations = $history | ForEach-Object {
@@ -1422,7 +1582,7 @@ function Invoke-AgentJobChecks {
             $thresholdSeconds = if ($avgSeconds -gt 30) { $avgSeconds * 1.5 } else { 900 }  # 15 min floor for very short/unknown-history jobs
             if ($elapsedSeconds -gt $thresholdSeconds) {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'AGENT_JOB_LONG_RUNNING' -Category 'Agent' -Severity 'Medium' `
-                    -CheckName 'Agent job running longer than usual' -ObjectName $r.JobName `
+                    -CheckName 'Agent job running longer than usual' -ObjectName $jobName `
                     -Detail ("Currently running {0:N0} min vs a historical average of {1:N0} min." -f ($elapsedSeconds / 60), ($avgSeconds / 60))
             }
         }
@@ -1511,13 +1671,13 @@ function Invoke-HadrChecks {
     )
 
     Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'LOGSHIPPING' -ScriptBlock {
-        $lsStatus = Test-DbaDbLogShipStatus -SqlInstance $ServerObject -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+        $lsStatus = @(Test-DbaDbLogShipStatus -SqlInstance $ServerObject -ErrorAction Stop)
         # Silent when log shipping isn't configured at all - only reports when there's something to say.
         foreach ($ls in $lsStatus) {
-            $outOfDateProp = $ls.PSObject.Properties | Where-Object { $_.Name -like '*OutOfDate*' -and $_.Value -eq $true }
-            if ($outOfDateProp) {
+            $statusText = [string]$ls.Status
+            if ($statusText -and $statusText -ne 'All OK') {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'HADR_LOGSHIP_LAG' -Category 'HA/DR' -Severity 'High' `
-                    -CheckName 'Log shipping restore/backup out of date' -ObjectName $ls.Database -Detail "Log shipping status flagged out-of-date on: $($outOfDateProp.Name -join ', ')."
+                    -CheckName 'Log shipping restore/backup out of date' -ObjectName $ls.Database -Detail "Log shipping status: $statusText"
             }
             else {
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'LOGSHIPPING' -Category 'HA/DR' -Severity 'OK' `
@@ -1527,7 +1687,7 @@ function Invoke-HadrChecks {
     }
 
     Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'AVAILABILITYGROUPS' -ScriptBlock {
-        $agDbs = Get-DbaAgDatabase -SqlInstance $ServerObject -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+        $agDbs = @(Get-DbaAgDatabase -SqlInstance $ServerObject -ErrorAction Stop)
         # Silent when no AG is configured - only reports when there's something to say.
         foreach ($agdb in $agDbs) {
             $issue = $false
@@ -1620,7 +1780,10 @@ function Invoke-TriageChecks {
     # --- Error log sweep: dumps, I/O errors, memory pressure, login storms ---
     Invoke-AuditCheck -SqlInstance $SqlInstance -CheckCode 'ERRORLOG' -ScriptBlock {
         $since = (Get-Date).AddDays(-[int]$Thresholds['ErrorLogScanDays'])
-        $entries = @(Get-DbaErrorLog -SqlInstance $ServerObject -After $since -ErrorAction Stop)
+        # Cap at the current log plus six archives (SQL Server default retention)
+        # so a host that never cycles logs does not force an unbounded sweep.
+        # -After still keeps only entries inside ErrorLogScanDays.
+        $entries = @(Get-DbaErrorLog -SqlInstance $ServerObject -After $since -LogNumber 0, 1, 2, 3, 4, 5, 6 -ErrorAction Stop)
 
         $patterns = @(
             @{ Code = 'ERRORLOG_DUMP';   Severity = 'High';   Label = 'Stack dump(s) in error log'
@@ -1714,12 +1877,25 @@ GROUP BY [database_id];
         # would silently skip this check. An exception routes it to a collection
         # issue instead, per the script's philosophy.
         $allSvcs = @(Get-DbaService -ComputerName $computerName -Type Engine, Agent -EnableException -ErrorAction Stop)
-        # Scope to this instance where the naming lines up; fall back to all
-        # services on the host if the filter matches nothing (defensive - the
-        # audit list may use aliases the service metadata doesn't).
-        $instName = if ($ServerObject.InstanceName) { $ServerObject.InstanceName } else { 'MSSQLSERVER' }
-        $svcs = @($allSvcs | Where-Object { $_.InstanceName -eq $instName })
-        if ($svcs.Count -eq 0) { $svcs = $allSvcs }
+        # Scope to this instance. Do not fall back to every SQL/Agent service on
+        # a multi-instance host when the name does not match - that mis-attributes
+        # sibling instances. Aliases/FQDN are already normalised via
+        # Resolve-DbaNetworkName; instance name comes from the connected SMO object.
+        $instName = if ($ServerObject.InstanceName) { [string]$ServerObject.InstanceName } else { 'MSSQLSERVER' }
+        $svcs = @($allSvcs | Where-Object {
+            $svcInst = [string]$_.InstanceName
+            if (-not $svcInst) {
+                if ($_.ServiceName -eq 'MSSQLSERVER' -or $_.ServiceName -eq 'SQLSERVERAGENT') { $svcInst = 'MSSQLSERVER' }
+                elseif ($_.ServiceName -like 'MSSQL$*') { $svcInst = $_.ServiceName.Substring(6) }
+                elseif ($_.ServiceName -like 'SQLAGENT$*') { $svcInst = $_.ServiceName.Substring(9) }
+                elseif ($_.ServiceName -like 'SQLAgent$*') { $svcInst = $_.ServiceName.Substring(9) }
+            }
+            $svcInst -eq $instName
+        })
+        if ($svcs.Count -eq 0) {
+            Add-CollectionIssue -SqlInstance $SqlInstance -CheckCode 'SERVICES' -ErrorMessage "No SQL Server Engine/Agent service on '$computerName' matched instance '$instName'. Host services were not attributed to this instance."
+            return
+        }
 
         foreach ($svc in $svcs) {
             if ($svc.ServiceType -eq 'Agent') {
@@ -1864,13 +2040,15 @@ WHERE [type] IN (0, 1)
                 if ($pctOfCap -ge [double]$Thresholds['FileMaxSizePercentWarn']) {
                     $flagged = $true
                     Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'DB_FILE_MAXSIZE_CAP' -Category 'Storage' -Severity 'High' `
-                        -CheckName 'File near its MAXSIZE cap' -ObjectName $obj -Detail ("File is at {0:N1}% of its {1:N1} GB MAXSIZE cap (threshold {2}%) - writes fail when it hits the cap." -f $pctOfCap, ([long]$f.MaxPages * 8 / 1024 / 1024), $Thresholds['FileMaxSizePercentWarn'])
+                        -CheckName 'File near its MAXSIZE cap' -ObjectName $obj -DatabaseName $f.DatabaseName -FileName $f.FileName `
+                        -Detail ("File is at {0:N1}% of its {1:N1} GB MAXSIZE cap (threshold {2}%) - writes fail when it hits the cap." -f $pctOfCap, ([long]$f.MaxPages * 8 / 1024 / 1024), $Thresholds['FileMaxSizePercentWarn'])
                 }
             }
             if ([long]$f.growth -eq 0) {
                 $flagged = $true
                 Add-Finding -Config $Config -SqlInstance $SqlInstance -CheckCode 'DB_FILE_AUTOGROW_OFF' -Category 'Storage' -Severity 'Medium' `
-                    -CheckName 'File autogrowth disabled' -ObjectName $obj -Detail "Autogrowth is off for this file - if it fills internally, writes fail with no safety net. Confirm deliberate pre-sizing with monitoring."
+                    -CheckName 'File autogrowth disabled' -ObjectName $obj -DatabaseName $f.DatabaseName -FileName $f.FileName `
+                    -Detail "Autogrowth is off for this file - if it fills internally, writes fail with no safety net. Confirm deliberate pre-sizing with monitoring."
             }
         }
         if (-not $flagged) {
@@ -1971,13 +2149,15 @@ function Get-PerfmonModeSettings {
         [int]$IntervalSecondsOverride
     )
     switch ($Mode) {
-        'Quick'    { $duration = 1;   $interval = 1 }
+        'Quick'    { $duration = 2;   $interval = 1 }
         'Trend'    { $duration = 90;  $interval = 2 }
         'Extended' { $duration = 480; $interval = 5 }
     }
     if ($DurationSecondsOverride) { $duration = $DurationSecondsOverride }
     if ($IntervalSecondsOverride) { $interval = $IntervalSecondsOverride }
-    $samples = if ($Mode -eq 'Quick') { 1 } else { [Math]::Max(2, [Math]::Floor($duration / $interval)) }
+    # Rate counters need at least two observations; a single first read returns 0.
+    $samples = [Math]::Max(2, [Math]::Floor($duration / $interval))
+    if ($Mode -eq 'Quick' -and -not $DurationSecondsOverride) { $samples = 2 }
     return @{ Duration = $duration; Interval = $interval; MaxSamples = $samples }
 }
 
@@ -2008,21 +2188,26 @@ function Get-SqlPerfCounterPaths {
     )
 }
 
-# Best-effort path using dbatools' genuine Windows Data Collector Set wrappers.
-# Only attempted when -PreferDbatoolsPerfmon is supplied; any failure here
-# falls through to the native Get-Counter path with no user-visible error.
+# Optional path using dbatools' genuine Windows Data Collector Set wrappers.
+# Only attempted when -PreferDbatoolsPerfmon is supplied. Creating a collector
+# set mutates target host state; cleanup failures are logged. Capture failures
+# fall through to the native Get-Counter path after a warning.
 function Try-DbatoolsPerfmonCapture {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [string]$ComputerName,
         [Parameter(Mandatory)] [string[]]$CounterPaths,
-        [Parameter(Mandatory)] [hashtable]$ModeSettings
+        [Parameter(Mandatory)] [hashtable]$ModeSettings,
+        [string]$SqlInstance = $ComputerName
     )
     $setName = "SqlEstateAudit_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+    $created = $false
     try {
         if (-not (Get-Command Get-DbaPfDataCollectorSetTemplate -ErrorAction SilentlyContinue)) { return $null }
 
+        Write-AuditLog -Level Warn -Message "[$SqlInstance] -PreferDbatoolsPerfmon creates a Windows Data Collector Set ('$setName') on $ComputerName; the set is removed after sampling."
         New-DbaPfDataCollectorSet -ComputerName $ComputerName -Name $setName -ErrorAction Stop | Out-Null
+        $created = $true
         # Custom counter sets vary by dbatools version - if this cmdlet shape doesn't
         # match, we bail out cleanly to the native fallback rather than guessing.
         Add-DbaPfDataCollectorCounter -ComputerName $ComputerName -CollectorSet $setName -Counter $CounterPaths -ErrorAction Stop | Out-Null
@@ -2030,11 +2215,25 @@ function Try-DbatoolsPerfmonCapture {
         Start-Sleep -Seconds $ModeSettings.Duration
         Stop-DbaPfDataCollectorSet -ComputerName $ComputerName -CollectorSet $setName -ErrorAction Stop | Out-Null
         $samples = Get-DbaPfDataCollectorCounterSample -ComputerName $ComputerName -CollectorSet $setName -ErrorAction Stop
-        Remove-DbaPfDataCollectorSet -ComputerName $ComputerName -CollectorSet $setName -ErrorAction SilentlyContinue | Out-Null
+        try {
+            Remove-DbaPfDataCollectorSet -ComputerName $ComputerName -CollectorSet $setName -ErrorAction Stop | Out-Null
+            $created = $false
+        }
+        catch {
+            Add-CollectionIssue -SqlInstance $SqlInstance -CheckCode 'PERFMON' -ErrorMessage "Failed to remove Data Collector Set '$setName' on ${ComputerName}: $($_.Exception.Message)"
+        }
         return $samples
     }
     catch {
-        try { Remove-DbaPfDataCollectorSet -ComputerName $ComputerName -CollectorSet $setName -ErrorAction SilentlyContinue | Out-Null } catch { }
+        Write-AuditLog -Level Warn -Message "[$SqlInstance] dbatools Perfmon capture failed: $($_.Exception.Message)"
+        if ($created) {
+            try {
+                Remove-DbaPfDataCollectorSet -ComputerName $ComputerName -CollectorSet $setName -ErrorAction Stop | Out-Null
+            }
+            catch {
+                Add-CollectionIssue -SqlInstance $SqlInstance -CheckCode 'PERFMON' -ErrorMessage "Failed to remove Data Collector Set '$setName' on ${ComputerName} after capture error: $($_.Exception.Message)"
+            }
+        }
         return $null
     }
 }
@@ -2062,7 +2261,7 @@ function Invoke-PerfmonCapture {
         $capturedVia = 'Get-Counter'
 
         if ($PreferDbatoolsPerfmon) {
-            $rawSamples = Try-DbatoolsPerfmonCapture -ComputerName $computerName -CounterPaths $counterPaths -ModeSettings $modeSettings
+            $rawSamples = Try-DbatoolsPerfmonCapture -ComputerName $computerName -CounterPaths $counterPaths -ModeSettings $modeSettings -SqlInstance $SqlInstance
             if ($rawSamples) { $capturedVia = 'dbatools Data Collector Set' }
         }
 
@@ -2425,7 +2624,27 @@ function Export-AuditCsv {
 # Escapes ] inside bracketed T-SQL identifiers ([X]] Y] style).
 function Get-TsqlBracketName {
     param([string]$Name)
+    if ($null -eq $Name) { $Name = '' }
     return '[' + ($Name -replace '\]', ']]') + ']'
+}
+
+# Escapes ' as '' inside N'...' T-SQL string literals.
+function Get-TsqlStringLiteral {
+    param([string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    return "N'" + ($Value -replace "'", "''") + "'"
+}
+
+function Get-FindingDbFileParts {
+    param($Finding)
+    $dbPart = $Finding.DatabaseName
+    $filePart = $Finding.FileName
+    if (-not $dbPart -or -not $filePart) {
+        $split = ([string]$Finding.ObjectName) -split '\.', 2
+        if (-not $dbPart) { $dbPart = $split[0] }
+        if (-not $filePart -and $split.Count -gt 1) { $filePart = $split[1] }
+    }
+    return @{ Database = $dbPart; File = $filePart }
 }
 
 function New-RemediationScript {
@@ -2441,9 +2660,9 @@ function New-RemediationScript {
     # Codes with no template fall back to the finding's Recommendation as a comment.
     $tsql = @{
         'BACKUP_FULL_STALE' = { param($f) $db = Get-TsqlBracketName $f.ObjectName
-            "BACKUP DATABASE $db TO DISK = N'<backup-path>\$($f.ObjectName)_Full.bak' WITH CHECKSUM, COMPRESSION, STATS = 10;" }
+            "BACKUP DATABASE $db TO DISK = $(Get-TsqlStringLiteral ("<backup-path>\$($f.ObjectName)_Full.bak")) WITH CHECKSUM, COMPRESSION, STATS = 10;" }
         'BACKUP_LOG_STALE' = { param($f) $db = Get-TsqlBracketName $f.ObjectName
-            "BACKUP LOG $db TO DISK = N'<backup-path>\$($f.ObjectName)_Log.trn' WITH CHECKSUM, COMPRESSION;" }
+            "BACKUP LOG $db TO DISK = $(Get-TsqlStringLiteral ("<backup-path>\$($f.ObjectName)_Log.trn")) WITH CHECKSUM, COMPRESSION;" }
         'BACKUP_SIMPLE_RECOVERY' = { param($f) $db = Get-TsqlBracketName $f.ObjectName
             "-- REVIEW & UNCOMMENT - only after confirming the business needs point-in-time recovery AND a log backup job is in place (FULL without log backups = unbounded log growth):`r`n-- ALTER DATABASE $db SET RECOVERY FULL;" }
         'CHECKDB_MISSING' = { param($f) "DBCC CHECKDB ($(Get-TsqlBracketName $f.ObjectName)) WITH NO_INFOMSGS, ALL_ERRORMSGS;" }
@@ -2451,18 +2670,21 @@ function New-RemediationScript {
         'SUSPECT_PAGES' = { param($f)
             "SELECT * FROM msdb.dbo.suspect_pages;  -- identify affected pages/databases first`r`nDBCC CHECKDB ($(Get-TsqlBracketName $f.ObjectName)) WITH NO_INFOMSGS, ALL_ERRORMSGS;" }
         'DB_STATE_BAD' = { param($f) $db = Get-TsqlBracketName $f.ObjectName
-            "-- Diagnose before acting - state, recent errors, and why recovery is not completing:`r`nSELECT name, state_desc, user_access_desc FROM sys.databases WHERE name = N'$($f.ObjectName)';`r`n-- If RECOVERY_PENDING due to missing files, fix the file paths/permissions then:`r`n-- ALTER DATABASE $db SET ONLINE;" }
+            "-- Diagnose before acting - state, recent errors, and why recovery is not completing:`r`nSELECT name, state_desc, user_access_desc FROM sys.databases WHERE name = $(Get-TsqlStringLiteral $f.ObjectName);`r`n-- If RECOVERY_PENDING due to missing files, fix the file paths/permissions then:`r`n-- ALTER DATABASE $db SET ONLINE;" }
         'DB_TRUSTWORTHY' = { param($f) "ALTER DATABASE $(Get-TsqlBracketName $f.ObjectName) SET TRUSTWORTHY OFF;" }
         'DB_AUTOSHRINK'  = { param($f) "ALTER DATABASE $(Get-TsqlBracketName $f.ObjectName) SET AUTO_SHRINK OFF;" }
         'DB_AUTOCLOSE'   = { param($f) "ALTER DATABASE $(Get-TsqlBracketName $f.ObjectName) SET AUTO_CLOSE OFF;" }
         'DB_PAGEVERIFY'  = { param($f) "ALTER DATABASE $(Get-TsqlBracketName $f.ObjectName) SET PAGE_VERIFY CHECKSUM;" }
-        'DB_OWNER_NOT_SA'= { param($f) "ALTER AUTHORIZATION ON DATABASE::$(Get-TsqlBracketName $f.ObjectName) TO [sa];" }
+        'DB_OWNER_NOT_SA'= { param($f) $sa = Get-SaLoginName -SqlInstance $f.SqlInstance
+            "ALTER AUTHORIZATION ON DATABASE::$(Get-TsqlBracketName $f.ObjectName) TO $(Get-TsqlBracketName $sa);" }
         'DB_COMPAT_LOW' = { param($f) $db = Get-TsqlBracketName $f.ObjectName
             "-- REVIEW & UNCOMMENT - only after application regression testing (optimizer behaviour changes):`r`n-- ALTER DATABASE $db SET COMPATIBILITY_LEVEL = <instance-native-level>;" }
         'DB_PERCENT_GROWTH' = { param($f) $db = Get-TsqlBracketName $f.ObjectName
             "-- List this database's files and their growth settings, then set fixed-MB growth per file:`r`nSELECT name, type_desc, growth, is_percent_growth FROM $db.sys.database_files;`r`n-- ALTER DATABASE $db MODIFY FILE (NAME = N'<logical-file-name>', FILEGROWTH = 256MB);" }
         'DB_ORPHANED_USER' = { param($f)
-            "-- In the affected database (see Detail), re-map or drop the orphaned user:`r`n-- ALTER USER [$($f.ObjectName)] WITH LOGIN = [$($f.ObjectName)];  -- if the login exists`r`n-- DROP USER [$($f.ObjectName)];                                   -- if stale (REVIEW first)" }
+            $userBracket = Get-TsqlBracketName $f.ObjectName
+            $dbHint = if ($f.DatabaseName) { "USE $(Get-TsqlBracketName $f.DatabaseName);`r`n" } else { "-- In the affected database (see Detail):`r`n" }
+            "${dbHint}-- Re-map or drop the orphaned user:`r`n-- ALTER USER $userBracket WITH LOGIN = $userBracket;  -- if the login exists`r`n-- DROP USER $userBracket;                                   -- if stale (REVIEW first)" }
         'SEC_XP_CMDSHELL' = { param($f)
             "-- REVIEW & UNCOMMENT - confirm nothing legitimate uses xp_cmdshell first:`r`n-- EXEC sp_configure 'show advanced options', 1; RECONFIGURE;`r`n-- EXEC sp_configure 'xp_cmdshell', 0; RECONFIGURE;" }
         'SEC_OLE_AUTOMATION' = { param($f)
@@ -2474,13 +2696,14 @@ function New-RemediationScript {
         'SEC_REMOTE_DAC' = { param($f)
             "-- REVIEW & UNCOMMENT - keep Remote DAC if this instance is administered remotely during incidents:`r`n-- EXEC sp_configure 'remote admin connections', 0; RECONFIGURE;" }
         'SEC_SA_ENABLED' = { param($f)
-            "-- REVIEW & UNCOMMENT - confirm no application connects as sa first (check error log / XE for sa logins):`r`n-- ALTER LOGIN [sa] DISABLE;" }
+            $sa = if ($f.ObjectName) { $f.ObjectName } else { Get-SaLoginName -SqlInstance $f.SqlInstance }
+            "-- REVIEW & UNCOMMENT - confirm no application connects as sa first (check error log / XE for sa logins):`r`n-- ALTER LOGIN $(Get-TsqlBracketName $sa) DISABLE;" }
         'SEC_BUILTIN_LOGIN' = { param($f)
             "-- REVIEW & UNCOMMENT - inventory who relies on this group login, create named replacements, THEN:`r`n-- DROP LOGIN $(Get-TsqlBracketName $f.ObjectName);" }
         'SEC_SERVER_TRIGGER' = { param($f)
             "-- REVIEW & UNCOMMENT - understand what the trigger does before disabling (a LOGON trigger may be access control):`r`n-- DISABLE TRIGGER $(Get-TsqlBracketName $f.ObjectName) ON ALL SERVER;" }
         'SEC_STARTUP_PROC' = { param($f)
-            "-- REVIEW & UNCOMMENT - verify the startup procedure is not required:`r`n-- EXEC sp_procoption @ProcName = N'$($f.ObjectName)', @OptionName = 'startup', @OptionValue = 'off';" }
+            "-- REVIEW & UNCOMMENT - verify the startup procedure is not required:`r`n-- EXEC sp_procoption @ProcName = $(Get-TsqlStringLiteral $f.ObjectName), @OptionName = 'startup', @OptionValue = 'off';" }
         'SEC_LOGIN_POLICY_OFF' = { param($f)
             "-- Per affected login (names in Detail) - CHECK_POLICY ON enforces complexity/lockout on future password changes:`r`n-- ALTER LOGIN [<login-name>] WITH CHECK_POLICY = ON;" }
         'SEC_WEAK_PASSWORD' = { param($f)
@@ -2515,21 +2738,22 @@ function New-RemediationScript {
         'AGENT_NO_FAILSAFE' = { param($f)
             "-- Fail-safe operator (requires the operator to exist first):`r`nEXEC master.dbo.sp_MSsetalertinfo @failsafeoperator = N'<team-operator>', @notificationmethod = 1;" }
         'AGENT_JOB_NO_OWNER' = { param($f)
-            "EXEC msdb.dbo.sp_update_job @job_name = N'$($f.ObjectName)', @owner_login_name = N'sa';" }
+            $sa = Get-SaLoginName -SqlInstance $f.SqlInstance
+            "EXEC msdb.dbo.sp_update_job @job_name = $(Get-TsqlStringLiteral $f.ObjectName), @owner_login_name = $(Get-TsqlStringLiteral $sa);" }
         'AGENT_JOB_NO_NOTIFY' = { param($f)
-            "EXEC msdb.dbo.sp_update_job @job_name = N'$($f.ObjectName)', @notify_level_email = 2, @notify_email_operator_name = N'<operator-name>';" }
+            "EXEC msdb.dbo.sp_update_job @job_name = $(Get-TsqlStringLiteral $f.ObjectName), @notify_level_email = 2, @notify_email_operator_name = N'<operator-name>';" }
         'AGENT_JOB_FAILED' = { param($f)
-            "-- Failure detail for this job (most recent runs first):`r`nEXEC msdb.dbo.sp_help_jobhistory @job_name = N'$($f.ObjectName)', @mode = 'FULL';" }
+            "-- Failure detail for this job (most recent runs first):`r`nEXEC msdb.dbo.sp_help_jobhistory @job_name = $(Get-TsqlStringLiteral $f.ObjectName), @mode = 'FULL';" }
         'TEMPDB_FILE_COUNT' = { param($f)
             "-- Add data files until tempdb matches (v)CPU count up to 8, all equally sized - template per file:`r`n-- ALTER DATABASE tempdb ADD FILE (NAME = N'tempdev<N>', FILENAME = N'<tempdb-path>\tempdev<N>.ndf', SIZE = <same-as-existing>MB, FILEGROWTH = 256MB);" }
         'DB_FILE_MAXSIZE_CAP' = { param($f)
-            $dbPart = ($f.ObjectName -split '\.', 2)[0]; $filePart = ($f.ObjectName -split '\.', 2)[1]
-            "-- REVIEW & UNCOMMENT - raising vs removing the cap is a capacity decision:`r`n-- ALTER DATABASE $(Get-TsqlBracketName $dbPart) MODIFY FILE (NAME = N'$filePart', MAXSIZE = UNLIMITED);" }
+            $parts = Get-FindingDbFileParts $f
+            "-- REVIEW & UNCOMMENT - raising vs removing the cap is a capacity decision:`r`n-- ALTER DATABASE $(Get-TsqlBracketName $parts.Database) MODIFY FILE (NAME = $(Get-TsqlStringLiteral $parts.File), MAXSIZE = UNLIMITED);" }
         'DB_FILE_AUTOGROW_OFF' = { param($f)
-            $dbPart = ($f.ObjectName -split '\.', 2)[0]; $filePart = ($f.ObjectName -split '\.', 2)[1]
-            "-- REVIEW & UNCOMMENT - only if the no-autogrow policy is NOT deliberate pre-sizing:`r`n-- ALTER DATABASE $(Get-TsqlBracketName $dbPart) MODIFY FILE (NAME = N'$filePart', FILEGROWTH = 256MB);" }
-        'DB_LOG_OUTSIZED' = { param($f) $db = Get-TsqlBracketName $f.ObjectName
-            "-- Find what is pinning the log before shrinking anything:`r`nSELECT name, log_reuse_wait_desc FROM sys.databases WHERE name = N'$($f.ObjectName)';`r`n-- If log_reuse_wait_desc = LOG_BACKUP, take log backups; only then consider a one-off DBCC SHRINKFILE on the log." }
+            $parts = Get-FindingDbFileParts $f
+            "-- REVIEW & UNCOMMENT - only if the no-autogrow policy is NOT deliberate pre-sizing:`r`n-- ALTER DATABASE $(Get-TsqlBracketName $parts.Database) MODIFY FILE (NAME = $(Get-TsqlStringLiteral $parts.File), FILEGROWTH = 256MB);" }
+        'DB_LOG_OUTSIZED' = { param($f)
+            "-- Find what is pinning the log before shrinking anything:`r`nSELECT name, log_reuse_wait_desc FROM sys.databases WHERE name = $(Get-TsqlStringLiteral $f.ObjectName);`r`n-- If log_reuse_wait_desc = LOG_BACKUP, take log backups; only then consider a one-off DBCC SHRINKFILE on the log." }
         'ERRORLOG_IO' = { param($f)
             "-- 823/824/825 = storage returned bad data. Check which databases are affected, then CHECKDB each:`r`nSELECT * FROM msdb.dbo.suspect_pages;`r`nEXEC sp_readerrorlog 0, 1, N'Error: 824';" }
         'ERRORLOG_LOGINFAIL' = { param($f)
@@ -2544,7 +2768,7 @@ function New-RemediationScript {
         'PERF_IFI_OFF' = { param($f)
             "-- OS-level: grant the SQL Server service account 'Perform volume maintenance tasks' (secpol.msc > Local Policies > User Rights Assignment), then restart the SQL service." }
         'SVC_AGENT_STOPPED' = { param($f)
-            "-- Host-level (PowerShell, elevated): Start-Service -Name '$($f.ObjectName)'; Set-Service -Name '$($f.ObjectName)' -StartupType Automatic" }
+            "-- Host-level (PowerShell, elevated): Start-Service -Name '$($f.ObjectName -replace '''', '''''')'; Set-Service -Name '$($f.ObjectName -replace '''', '''''')' -StartupType Automatic" }
         'SVC_ACCOUNT_PRIVILEGED' = { param($f)
             "-- Host-level: move the service to a virtual account / gMSA / dedicated low-privilege account via SQL Server Configuration Manager (NOT services.msc - Configuration Manager handles ACLs/SPNs)." }
     }
@@ -2849,7 +3073,7 @@ function New-AuditHtmlReport {
     $perfmonNoticeHtml = ''
     if ($PerfmonRan) {
         $perfmonNoticeHtml = @"
-<div class="notice">Perfmon capture ran in <strong>$PerfmonMode</strong> mode across $($InstanceList.Count) instance(s). Counter thresholds flagged above are estate-audit-time signals, not a substitute for ongoing monitoring.</div>
+<div class="notice">Perfmon capture ran in <strong>$(ConvertTo-HtmlEncoded $PerfmonMode)</strong> mode across $($InstanceList.Count) instance(s). Counter thresholds flagged above are estate-audit-time signals, not a substitute for ongoing monitoring.</div>
 "@
     }
 
@@ -2948,7 +3172,7 @@ function New-AuditHtmlReport {
 
   <div class="card">
     <h3>Methodology</h3>
-    <p class="muted">Read-only survey via the dbatools PowerShell module. Configuration source: <span class="tag">$configSourceLabel</span>. Backup thresholds: full &le; $($Config.Thresholds['FullBackupMaxDays']) day(s), log &le; $($Config.Thresholds['LogBackupMaxMinutes']) minute(s). CHECKDB &le; $($Config.Thresholds['CheckDbMaxDays']) day(s). Disk space flagged when free space falls below: $($Config.Thresholds['DiskFreePercentWarn'])% (warn) / $($Config.Thresholds['DiskFreePercentCrit'])% (critical). Query Store storage warned at &ge; $($Config.Thresholds['QueryStoreStoragePercentWarn'])% used. Certificates warned within $($Config.Thresholds['CertExpiryWarnDays']) day(s) of expiry.</p>
+    <p class="muted">Read-only survey via the dbatools PowerShell module. Configuration source: <span class="tag">$(ConvertTo-HtmlEncoded $configSourceLabel)</span>. Backup thresholds: full &le; $($Config.Thresholds['FullBackupMaxDays']) day(s), log &le; $($Config.Thresholds['LogBackupMaxMinutes']) minute(s). CHECKDB &le; $($Config.Thresholds['CheckDbMaxDays']) day(s). Disk space flagged when free space falls below: $($Config.Thresholds['DiskFreePercentWarn'])% (warn) / $($Config.Thresholds['DiskFreePercentCrit'])% (critical). Query Store storage warned at &ge; $($Config.Thresholds['QueryStoreStoragePercentWarn'])% used. Certificates warned within $($Config.Thresholds['CertExpiryWarnDays']) day(s) of expiry.</p>
   </div>
 
 </div>
@@ -2981,9 +3205,15 @@ function New-AuditHtmlReport {
 $Script:ChartEngineOk = Initialize-ChartEngine
 
 try {
+    if ($TrustServerCertificate) {
+        try { Set-DbatoolsConfig -FullName sql.connection.trustcert -Value $true -ErrorAction Stop | Out-Null }
+        catch { Write-AuditLog -Level Warn -Message "Could not set dbatools sql.connection.trustcert: $($_.Exception.Message)" }
+    }
+
     $instanceList = Resolve-AuditInstanceList -SqlInstance $SqlInstance -InstancesFile $InstancesFile `
         -CmsInstance $CmsInstance -CmsGroup $CmsGroup -DiscoverInstances:$DiscoverInstances `
-        -DiscoveryDomain $DiscoveryDomain -DiscoveryIpRange $DiscoveryIpRange -ExcludeInstance $ExcludeInstance
+        -DiscoveryDomain $DiscoveryDomain -DiscoveryIpRange $DiscoveryIpRange -ExcludeInstance $ExcludeInstance `
+        -SqlCredential $SqlCredential -TrustServerCertificate:$TrustServerCertificate
 
     $parameterDefaults = @{
         FullBackupMaxDays        = $FullBackupMaxDays
@@ -3002,7 +3232,9 @@ try {
         LoginFailStormCount      = $LoginFailStormCount
         FileMaxSizePercentWarn   = $FileMaxSizePercentWarn
     }
-    $config = Get-AuditConfig -ParameterDefaults $parameterDefaults -ConfigSqlInstance $ConfigSqlInstance -ConfigDatabase $ConfigDatabase
+    $config = Get-AuditConfig -ParameterDefaults $parameterDefaults -ConfigSqlInstance $ConfigSqlInstance -ConfigDatabase $ConfigDatabase `
+        -SqlCredential $SqlCredential -TrustServerCertificate:$TrustServerCertificate
+    $script:AuditConfig = $config
     $thresholds = $config.Thresholds
 
     Write-AuditLog -Level Section -Message "Surveying $($instanceList.Count) instance(s)"
@@ -3013,6 +3245,7 @@ try {
         try {
             $connParams = @{ SqlInstance = $inst; ErrorAction = 'Stop' }
             if ($SqlCredential) { $connParams['SqlCredential'] = $SqlCredential }
+            if ($TrustServerCertificate) { $connParams['TrustServerCertificate'] = $true }
             $server = Connect-DbaInstance @connParams
         }
         catch {
@@ -3021,7 +3254,18 @@ try {
         }
         $connectedCount++
 
-        Invoke-InstanceLevelChecks -SqlInstance $inst -ServerObject $server -Thresholds $thresholds -Config $config -SqlCredential $SqlCredential
+        try {
+            $saRow = Invoke-DbaQuery -SqlInstance $server -Query "SELECT [name] FROM sys.server_principals WITH (NOLOCK) WHERE [principal_id] = 1 OR [sid] = 0x01;" -ErrorAction Stop | Select-Object -First 1
+            $saName = if ($saRow -and $saRow.name) { [string]$saRow.name } else { 'sa' }
+        }
+        catch {
+            $saName = 'sa'
+            Add-CollectionIssue -SqlInstance $inst -CheckCode 'SEC_SA_RESOLVE' -ErrorMessage "Could not resolve built-in sa principal: $($_.Exception.Message)"
+        }
+        $Script:SaLoginByInstance[$inst] = $saName
+        $script:CurrentSaLoginName = $saName
+
+        Invoke-InstanceLevelChecks -SqlInstance $inst -ServerObject $server -Thresholds $thresholds -Config $config
         Invoke-DatabaseLevelChecks -SqlInstance $inst -ServerObject $server -Thresholds $thresholds -Config $config
         Invoke-AgentJobChecks -SqlInstance $inst -ServerObject $server -Config $config
         Invoke-HadrChecks -SqlInstance $inst -ServerObject $server -Config $config

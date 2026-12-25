@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     WIP -Runs daily health, configuration and security checks across one or more SQL Server instances.
@@ -13,7 +14,9 @@
     Status values: OK | Warning | Critical | Info
 
 .PARAMETER Instances
-    Comma-separated list of SQL Server instances to check. Default: ssms\win11
+    One or more SQL Server instances to check. Accepts a string array
+    (-Instances "SQL01","SQL02\PROD") or a comma-separated list. host,port
+    pairs such as SQL-PRD1\INST1,1433 are kept together. Default: ssms\win11
 
 .PARAMETER Exclude
     A single instance name to drop from the list.
@@ -32,6 +35,10 @@
 
 .PARAMETER Quiet
     Suppress console output (useful when only the JSON export is wanted).
+
+.PARAMETER UpdateBuildReference
+    Switch. Calls Update-DbaBuildReference before Test-DbaBuild. Off by default
+    so air-gapped / offline runs do not hit the internet on every invocation.
 
 .NOTES
     Author        : Richard Armstrong-Finnerty
@@ -58,17 +65,21 @@
 
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)] [string]$Instances = 'ssms\win11',
+    [Parameter(Position = 0)] [string[]]$Instances = @('ssms\win11'),
     [Parameter(Position = 1)] [string]$Exclude = '',
     [Parameter()] [string]$ConfigPath = '',
     [Parameter()] [string]$OutputJsonPath = '',
     [Parameter()] [pscredential]$SqlCredential,
-    [Parameter()] [switch]$Quiet
+    [Parameter()] [switch]$Quiet,
+    [Parameter()] [switch]$UpdateBuildReference
 )
 
 #region --------------------------------------------------------------- Setup
 
-Write-Output "v2"
+if (-not (Get-Module -ListAvailable -Name dbatools)) {
+    throw "dbatools module is required and was not found. Install with: Install-Module dbatools -Scope CurrentUser"
+}
+Import-Module dbatools -ErrorAction Stop
 
 $Config = $null
 if ($ConfigPath) {
@@ -79,10 +90,35 @@ if ($ConfigPath) {
 
 $thresholds = if ($Config) { $Config.thresholds } else { $null }
 
-# Instance list: comma-separated, trimmed, de-blanked, with -Exclude removed.
-$instanceList = @($Instances -split ',' |
-    ForEach-Object { $_.Trim() } |
-    Where-Object { $_ -and $_ -ne $Exclude })
+function ConvertTo-SqlInstanceList {
+    # Accepts string[] or comma-separated text. A numeric token after a comma
+    # is treated as a port (host,1433) rather than a second instance.
+    param(
+        [string[]]$Instances,
+        [string]$Exclude = ''
+    )
+    $resolved = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($Instances)) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        $current = $null
+        foreach ($part in ($item -split ',')) {
+            $trim = $part.Trim()
+            if (-not $trim) { continue }
+            if ($trim -match '^\d+$' -and $current) {
+                $current = "$current,$trim"
+            }
+            else {
+                if ($current -and $current -ne $Exclude) { $resolved.Add($current) }
+                $current = $trim
+            }
+        }
+        if ($current -and $current -ne $Exclude) { $resolved.Add($current) }
+    }
+    return @($resolved)
+}
+
+# Instance list: array or comma-separated, port-aware, trimmed, with -Exclude removed.
+$instanceList = @(ConvertTo-SqlInstanceList -Instances $Instances -Exclude $Exclude)
 
 if ($instanceList.Count -eq 0) { throw "No instances to check." }
 
@@ -142,6 +178,7 @@ function Add-Result {
         Details  = @($Details)
         Value    = $Value
         Unit     = $Unit
+        Message  = $Message
     })
 
     if ($Quiet) { return }
@@ -197,6 +234,17 @@ function Get-Threshold {
     if ($null -ne $Object -and $null -ne $Object.$Name) { $Object.$Name } else { $Default }
 }
 
+function Add-CheckFailure {
+    param(
+        [string]$Instance,
+        [string]$Category,
+        [string]$Name,
+        [Parameter(Mandatory)]$ErrorRecord
+    )
+    Add-Result -Section 'Instance' -Instance $Instance -Category $Category -Name $Name `
+        -Status 'Critical' -Message $ErrorRecord.Exception.Message
+}
+
 #endregion
 
 #region --------------------------------------------------------------- T-SQL
@@ -249,7 +297,7 @@ AND start_execution_date IS NOT NULL
 AND stop_execution_date IS NULL;
 "@
 
-$ssisThreshold = Get-Threshold $thresholds 'ssisLongRunningSeconds' 7200
+$ssisThreshold = [int](Get-Threshold $thresholds 'ssisLongRunningSeconds' 7200)
 $ssis_running_processes_TSQL = @"
 IF EXISTS (SELECT 1 FROM sys.databases WHERE name = 'SSISDB' AND state_desc = 'ONLINE')
 BEGIN
@@ -324,8 +372,13 @@ if ($Config -and $Config.volumeHosts) {
 
 #endregion
 
-if (-not $Quiet) { Write-Output "`nRefreshing Cumulative Update index" }
-try { Update-DbaBuildReference -ErrorAction Stop | Out-Null } catch { }
+if ($UpdateBuildReference) {
+    if (-not $Quiet) { Write-Output "`nRefreshing Cumulative Update index" }
+    try { Update-DbaBuildReference -ErrorAction Stop | Out-Null }
+    catch {
+        if (-not $Quiet) { Write-Warning "Could not refresh the Cumulative Update index (offline or unreachable): $($_.Exception.Message)" }
+    }
+}
 
 #region --------------------------------------------------------------- Log shipping (config-driven)
 
@@ -369,8 +422,12 @@ if ($Config -and $Config.uptimeHosts) {
         $hostName = if ($h -is [string]) { $h } else { $h.name }
         $hostTz   = if ($h -is [string]) { $null } else { $h.timeZone }
         try {
-            $boot = (Get-CimInstance -ComputerName $hostName -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
-            $span = New-TimeSpan -Start $boot -End (Get-NowFor $hostTz)
+            $os = Get-CimInstance -ComputerName $hostName -ClassName Win32_OperatingSystem -ErrorAction Stop
+            $boot = $os.LastBootUpTime
+            # Compare boot time with the remote host's own clock so a checker
+            # running in a different time zone does not skew uptime.
+            $nowOnHost = if ($os.LocalDateTime) { $os.LocalDateTime } else { Get-NowFor $hostTz }
+            $span = New-TimeSpan -Start $boot -End $nowOnHost
             $status = if ($span.TotalDays -lt 1) { 'Critical' } else { 'OK' }
             Add-Result -Section 'Hosts' -HostName $hostName -Category 'Uptime' `
                        -Name $hostName -Status $status -Value ([math]::Round($span.TotalDays, 2)) -Unit 'days' `
@@ -417,7 +474,7 @@ foreach ($instance in $instanceList) {
         $edition  = (Get-DbaInstanceProperty -SqlInstance $server -InstanceProperty Edition).Value
         $physical = (Get-DbaInstanceProperty -SqlInstance $server -InstanceProperty ComputerNamePhysicalNetBIOS).Value
         Add-Result -Section 'Instance' -Instance $instance -HostName ([string]$physical) -Category 'Info' -Name 'Edition' -Status 'Info' -Message ([string]$edition)
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Info' -Name 'Edition' -ErrorRecord $_ }
 
     # --- Instance uptime (local server time) ---
     try {
@@ -425,7 +482,7 @@ foreach ($instance in $instanceList) {
         $span = New-TimeSpan -Start $started -End (Get-Date)
         $st = if ($span.TotalDays -lt 1) { 'Warning' } else { 'OK' }
         Add-Result -Section 'Instance' -Instance $instance -Category 'Info' -Name 'Instance uptime' -Status $st -Value ([math]::Round($span.TotalDays,2)) -Unit 'days' -Message (Format-Uptime $span)
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Info' -Name 'Instance uptime' -ErrorRecord $_ }
 
     # --- Build / CU level ---
     try {
@@ -449,7 +506,7 @@ foreach ($instance in $instanceList) {
     try {
         $ram = [math]::Round((Invoke-DbaQuery -SqlInstance $server -Query $current_ram_gb).'GB RAM', 2)
         Add-Result -Section 'Instance' -Instance $instance -Category 'Info' -Name 'Current used RAM' -Status 'Info' -Value $ram -Unit 'GB'
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Info' -Name 'Current used RAM' -ErrorRecord $_ }
     try {
         $cores = (Invoke-DbaQuery -SqlInstance $server -Query $totalCpuCores).totalCpuCores
         Add-Result -Section 'Instance' -Instance $instance -Category 'Info' -Name 'CPU cores available' -Status 'Info' -Value $cores -Unit 'cores'
@@ -457,13 +514,13 @@ foreach ($instance in $instanceList) {
         if ($unusable -ne 0) {
             Add-Result -Section 'Instance' -Instance $instance -Category 'Info' -Name 'CPU unusable cores' -Status 'Critical' -Value $unusable -Unit 'cores'
         }
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Info' -Name 'CPU cores available' -ErrorRecord $_ }
 
     # --- Security configuration ---
     try {
         Add-EntityCheck -Instance $instance -Category 'Security' -Name 'No Windows BUILTIN groups should be Logins' `
             -Offenders (Get-DbaLogin -SqlInstance $server | Where-Object { $_.Name -like 'BUILTIN*' })
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Security' -Name 'No Windows BUILTIN groups should be Logins' -ErrorRecord $_ }
 
     try {
         $cfg = Get-DbaSpConfigure -SqlInstance $server
@@ -482,12 +539,12 @@ foreach ($instance in $instanceList) {
                 Add-Result -Section 'Instance' -Instance $instance -Category 'Security' -Name $c.Name -Status 'OK'
             }
         }
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Security' -Name 'Security configuration' -ErrorRecord $_ }
 
     try {
         Add-EntityCheck -Instance $instance -Category 'Security' -Name 'No startup procedures allowed' `
             -Offenders (Invoke-DbaQuery -SqlInstance $server -Query $startupProcQuery) -Property 'name'
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Security' -Name 'No startup procedures allowed' -ErrorRecord $_ }
 
     # --- [sa] login disabled (generic: the real sa is login ID 1) ---
     try {
@@ -498,7 +555,7 @@ foreach ($instance in $instanceList) {
         } else {
             Add-Result -Section 'Instance' -Instance $instance -Category 'Security' -Name "[$saName] login should be disabled" -Status 'OK'
         }
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Security' -Name 'sa login should be disabled' -ErrorRecord $_ }
 
     # --- Agent jobs ---
     try {
@@ -508,7 +565,7 @@ foreach ($instance in $instanceList) {
             -Offenders ($jobs | Where-Object { $_.OwnerLoginName -ne $sa })
         Add-EntityCheck -Instance $instance -Category 'Agent' -Name 'Every job should have a schedule' `
             -Offenders ($jobs | Where-Object { $_.HasSchedule -eq $false })
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Agent' -Name 'Agent job ownership/schedule' -ErrorRecord $_ }
 
     try {
         $failed = New-Object System.Collections.Generic.List[object]
@@ -518,7 +575,7 @@ foreach ($instance in $instanceList) {
             }
         }
         Add-EntityCheck -Instance $instance -Category 'Agent' -Name 'There should not be any failed Agent jobs' -Offenders $failed
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Agent' -Name 'There should not be any failed Agent jobs' -ErrorRecord $_ }
 
     # --- Long-running jobs (vs prescribed multiple of average duration) ---
     try {
@@ -536,7 +593,7 @@ foreach ($instance in $instanceList) {
             if ($breach) { $longRunning.Add([pscustomobject]@{ Name = $job.job_name }) }
         }
         Add-EntityCheck -Instance $instance -Category 'Agent' -Name 'No job should run longer than its prescribed multiple of average duration' -Offenders $longRunning
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Agent' -Name 'No job should run longer than its prescribed multiple of average duration' -ErrorRecord $_ }
 
     # --- Database state / configuration ---
     try {
@@ -545,8 +602,10 @@ foreach ($instance in $instanceList) {
         Add-EntityCheck -Instance $instance -Category 'Database' -Name 'No database other than [msdb] should be Trustworthy' `
             -Offenders ($databases | Where-Object { $_.Name -ne 'msdb' -and $_.is_trustworthy_on -eq 1 })
 
-        Add-EntityCheck -Instance $instance -Category 'Database' -Name "Every database should use compatibility level $targetCompat" `
-            -Offenders ($databases | Where-Object { $_.compatibility_level -ne $targetCompat })
+        $modelCompat = ($databases | Where-Object { $_.Name -eq 'model' } | Select-Object -First 1).compatibility_level
+        $compatBaseline = if ($modelCompat) { [int]$modelCompat } else { [int]$targetCompat }
+        Add-EntityCheck -Instance $instance -Category 'Database' -Name "No database should be below compatibility level $compatBaseline" `
+            -Offenders ($databases | Where-Object { [int]$_.compatibility_level -lt $compatBaseline })
 
         $stateChecks = @(
             @{ State = 'SUSPECT';          Name = 'No database should be in the "Suspect" state' },
@@ -587,39 +646,41 @@ foreach ($instance in $instanceList) {
     # --- All databases Normal ---
     try {
         Add-EntityCheck -Instance $instance -Category 'Database' -Name 'All databases should be in the "Normal" state' `
-            -Offenders (Get-DbaDatabase -SqlInstance $server -Status Normal | Where-Object { $_.Status -ne 'Normal' })
-    } catch { }
+            -Offenders (Get-DbaDatabase -SqlInstance $server | Where-Object { $_.Status -ne 'Normal' -and $_.Name -notlike '### TEST RESTORE ###*' })
+    } catch { Add-CheckFailure -Instance $instance -Category 'Database' -Name 'All databases should be in the "Normal" state' -ErrorRecord $_ }
 
     # --- DBCC CHECKDB freshness ---
     try {
         $normal = (Get-DbaDatabase -SqlInstance $server -Status Normal).Name
+        $checkDbCutoff = (Get-Date).AddDays(-7)
         Add-EntityCheck -Instance $instance -Category 'Integrity' -Name 'Latest DBCC CHECKDB should be successful and within 7 days' `
-            -Offenders (Get-DbaLastGoodCheckDb -SqlInstance $server -ExcludeDatabase tempdb -Database $normal | Where-Object { $null -eq $_.LastGoodCheckDb -and $_.Database -notlike '### TEST RESTORE ###*' }) -Property 'Database'
-    } catch { }
+            -Offenders (Get-DbaLastGoodCheckDb -SqlInstance $server -ExcludeDatabase tempdb -Database $normal | Where-Object {
+                $_.Database -notlike '### TEST RESTORE ###*' -and ($null -eq $_.LastGoodCheckDb -or $_.LastGoodCheckDb -lt $checkDbCutoff)
+            }) -Property 'Database'
+    } catch { Add-CheckFailure -Instance $instance -Category 'Integrity' -Name 'Latest DBCC CHECKDB should be successful and within 7 days' -ErrorRecord $_ }
 
     # --- Backups ---
     try {
         $fullCut = (Get-Date).AddHours(-$fullHours)
         Add-EntityCheck -Instance $instance -Category 'Backup' -Name "Full backup for every database within $fullHours hours" `
             -Offenders (Get-DbaDatabase -SqlInstance $server -ExcludeDatabase tempdb -OnlyAccessible | Where-Object { $_.Name -notlike '### TEST RESTORE ###*' -and $fullCut -gt $_.LastFullBackup })
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Backup' -Name "Full backup for every database within $fullHours hours" -ErrorRecord $_ }
 
     try {
         $today = (Get-Date).DayOfWeek
-        $diffOffenders = Get-DbaDatabase -SqlInstance $server -OnlyAccessible -WarningAction SilentlyContinue | Where-Object {
-            $_.Name -notlike '### TEST RESTORE ###*' -and (
-                ($today -eq 'Monday' -and (Get-Date).AddHours(-$diffMonday) -gt $_.LastDiffBackup) -or
-                ($today -notin @('Sunday', 'Monday') -and (Get-Date).AddHours(-$diffWeekday) -gt $_.LastDiffBackup)
-            )
+        $diffHours = if ($today -in @('Sunday', 'Monday')) { $diffMonday } else { $diffWeekday }
+        $diffCut = (Get-Date).AddHours(-$diffHours)
+        $diffOffenders = Get-DbaDatabase -SqlInstance $server -ExcludeDatabase tempdb -OnlyAccessible -WarningAction SilentlyContinue | Where-Object {
+            $_.Name -notlike '### TEST RESTORE ###*' -and $diffCut -gt $_.LastDiffBackup
         }
         Add-EntityCheck -Instance $instance -Category 'Backup' -Name 'Diff backup within window (Sun/Mon adjusted)' -Offenders $diffOffenders
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Backup' -Name 'Diff backup within window (Sun/Mon adjusted)' -ErrorRecord $_ }
 
     try {
         $logCut = (Get-Date).AddMinutes(-$logMins)
         Add-EntityCheck -Instance $instance -Category 'Backup' -Name "Log backup within $logMins minutes for Full/BulkLogged databases" `
             -Offenders (Get-DbaDatabase -SqlInstance $server -RecoveryModel Full, BulkLogged -OnlyAccessible -WarningAction SilentlyContinue | Where-Object { $logCut -gt $_.LastLogBackup -and $_.Name -notlike '### TEST RESTORE ###*' })
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Backup' -Name "Log backup within $logMins minutes for Full/BulkLogged databases" -ErrorRecord $_ }
 
     try {
         $latestVmBackup = (Invoke-DbaQuery -SqlInstance $server -Query $lastVmBackupQuery).LatestType7Backup
@@ -628,7 +689,7 @@ foreach ($instance in $instanceList) {
         } else {
             Add-Result -Section 'Instance' -Instance $instance -Category 'Backup' -Name 'No Type 7 (VM) backups in past 8 days' -Status 'OK'
         }
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Backup' -Name 'No Type 7 (VM) backups in past 8 days' -ErrorRecord $_ }
 
     # --- Restores in past 24h (informational) ---
     try {
@@ -638,7 +699,7 @@ foreach ($instance in $instanceList) {
         } else {
             Add-Result -Section 'Instance' -Instance $instance -Category 'Restore' -Name 'Database restores during past 24 hours' -Status 'OK'
         }
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'Restore' -Name 'Database restores during past 24 hours' -ErrorRecord $_ }
 
     # --- SSIS long-running ---
     try {
@@ -648,7 +709,7 @@ foreach ($instance in $instanceList) {
         } else {
             Add-Result -Section 'Instance' -Instance $instance -Category 'SSIS' -Name 'No SSIS long-running processes' -Status 'OK'
         }
-    } catch { }
+    } catch { Add-CheckFailure -Instance $instance -Category 'SSIS' -Name 'No SSIS long-running processes' -ErrorRecord $_ }
 }
 
 #endregion
@@ -669,7 +730,7 @@ $summary = [pscustomobject]@{
 if (-not $Quiet) {
     Write-Host "`nSummary" -ForegroundColor White
     Write-Host ("  OK: {0}  Warning: {1}  Critical: {2}  Info: {3}" -f $summary.ok, $summary.warning, $summary.critical, $summary.info) -ForegroundColor Yellow
-    Write-Output "`nDuration: $($duration.Minutes) min $($duration.Seconds) sec`n"
+    Write-Output "`nDuration: $([math]::Floor($duration.TotalMinutes)) min $($duration.Seconds) sec`n"
 }
 
 if ($OutputJsonPath) {
@@ -687,11 +748,19 @@ if ($OutputJsonPath) {
 }
 
 # --- Optional email ---
-if ($Config -and $Config.email -and $Config.email.enabled -and $transcriptLog) {
+if ($Config -and $Config.email -and $Config.email.enabled) {
     try {
-        $body = Get-Content -LiteralPath $transcriptLog -Raw
-        Send-MailMessage -From $Config.email.from -To $Config.email.to -Subject $Config.email.subject -Body $body -SmtpServer $Config.email.smtpServer
-    } catch { }
+        if ($transcriptLog -and (Test-Path -LiteralPath $transcriptLog)) {
+            $body = Get-Content -LiteralPath $transcriptLog -Raw
+        }
+        else {
+            $body = ($script:Results | Format-Table -AutoSize | Out-String)
+        }
+        Send-MailMessage -From $Config.email.from -To $Config.email.to -Subject $Config.email.subject -Body $body -SmtpServer $Config.email.smtpServer -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Email send failed: $($_.Exception.Message)"
+    }
 }
 
 if ($transcriptLog) { Stop-Transcript | Out-Null }
