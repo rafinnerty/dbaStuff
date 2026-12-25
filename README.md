@@ -143,7 +143,7 @@ For each object it generates the correct DDL:
 - **Heaps** → temporary clustered index on the target FG, then `DROP ... WITH (MOVE TO [TargetFG])`.
 - **Nonclustered indexes** → recreated on the target FG, reproducing filtered predicates, included columns, uniqueness and key sort direction.
 
-`SORT_IN_TEMPDB = ON` throughout; compression configurable; `ONLINE` optional (Enterprise / Developer).
+`SORT_IN_TEMPDB = ON` throughout; compression configurable; `ONLINE` optional (Enterprise / Developer). Index rebuilds preserve `FILLFACTOR`, `PAD_INDEX`, `IGNORE_DUP_KEY`, lock options, and `STATISTICS_NORECOMPUTE`. Disabled indexes are skipped so `DROP_EXISTING` does not silently re-enable them.
 
 **By design the default is script-only.** Nothing runs until you pass `-Execute`. Review the T-SQL, take a backup, and run in a maintenance window with adequate free space and log headroom.
 
@@ -159,9 +159,26 @@ For each object it generates the correct DDL:
 # Execute, forcing PAGE compression, online
 .\shrinkDbObjects.ps1 -SqlInstance SQL01 -Database Sales `
     -TargetFileGroup DATA_FG2 -Compression Page -Online -Execute
+
+# Resume a partial run; target specific tables, largest first
+.\shrinkDbObjects.ps1 -SqlInstance SQL01 -Database Sales `
+    -TargetFileGroup DATA_FG2 -SkipAlreadyOnTarget `
+    -IncludeTable 'dbo.Orders','dbo.OrderLines' -OrderBy SizeDesc -Execute
+
+# Online rebuilds that wait with a low-priority lock (SQL Server 2014+)
+.\shrinkDbObjects.ps1 -SqlInstance SQL01 -Database Sales `
+    -TargetFileGroup DATA_FG2 -Online -LowPriorityAbortAfterMinutes 5 `
+    -LowPriorityAbortAfterWait SELF -Execute
 ```
 
-Columnstore indexes are relocated only with `-IncludeColumnstore`. Partitioned, XML / spatial / full-text / in-memory / FILESTREAM structures are skipped with a warning by design — they need bespoke handling. Prefers **dbatools**, falls back to the **SqlServer** module, then raw `SqlClient`.
+Optional targeting and operational switches:
+
+- `-IncludeTable` / `-ExcludeTable` — `schema.table` include and exclude lists.
+- `-OrderBy Name|SizeAsc|SizeDesc` — processing order (`Name` is the default).
+- `-SkipAlreadyOnTarget` — skip objects already on the target filegroup when compression already matches (always true with `-Compression AsIs`).
+- `-LowPriorityAbortAfterMinutes` / `-LowPriorityAbortAfterWait` — `WAIT_AT_LOW_PRIORITY` for `-Online` operations (`NONE`, `SELF`, or `BLOCKERS`).
+
+Columnstore indexes are relocated only with `-IncludeColumnstore`. Partitioned, XML / spatial / full-text / indexed views / in-memory / FILESTREAM structures, and disabled indexes, are skipped with a warning by design — they need bespoke handling. Prefers **dbatools**, falls back to the **SqlServer** module, then raw `SqlClient`. `-StatementTimeout 0` is unlimited.
 
 
 ---
