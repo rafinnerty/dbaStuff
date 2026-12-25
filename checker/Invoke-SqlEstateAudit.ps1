@@ -405,10 +405,16 @@ function Resolve-AuditInstanceList {
     if ($CmsInstance) {
         try {
             Write-AuditLog "Querying CMS '$CmsInstance' for registered servers..."
-            $regParams = @{ SqlInstance = $CmsInstance }
+            # Get-DbaRegServer has no -TrustServerCertificate parameter. Connect first
+            # so certificate trust (and credentials) apply to the CMS session, then
+            # pass the connected server object through.
+            $cmsConn = @{ SqlInstance = $CmsInstance; ErrorAction = 'Stop' }
+            if ($SqlCredential) { $cmsConn['SqlCredential'] = $SqlCredential }
+            if ($TrustServerCertificate) { $cmsConn['TrustServerCertificate'] = $true }
+            $cmsServer = Connect-DbaInstance @cmsConn
+
+            $regParams = @{ SqlInstance = $cmsServer }
             if ($CmsGroup) { $regParams['Group'] = $CmsGroup }
-            if ($SqlCredential) { $regParams['SqlCredential'] = $SqlCredential }
-            if ($TrustServerCertificate) { $regParams['TrustServerCertificate'] = $true }
             $regServers = Get-DbaRegServer @regParams -ErrorAction Stop
             foreach ($rs in $regServers) {
                 $name = $rs.ServerName
