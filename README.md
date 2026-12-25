@@ -17,7 +17,8 @@ Two principles run through all of it:
 | --- | --- | --- |
 | [`plan-visualizer`](plan-visualizer) | `plan_visualizer_v4.html` | Single-file, offline execution-plan viewer. Drag in a `.sqlplan` or a JSON bundle from the analyzer and get an interactive diagram, cost/cardinality grid, and a tuning-insights panel. |
 | [`execution-plans`](execution-plans) | `executionPlanReport_v10.ps1` (`Get-SqlPlanInsights`) | Parses ShowPlan XML like an automated tuning consultant — CE mismatches, TempDB spills, SARGability violations, implicit conversions, parameter-sniffing risk — and can augment it with live Query Store / index telemetry. |
-| [`checker`](checker) | `Invoke-SqlEstateChecks_v2.ps1` | **(WIP)** Read-only estate-wide health check across a list of instances — configuration drift, backup/integrity currency, capacity risks — rolled up into a single self-contained HTML report. |
+| [`checker`](checker) | `Invoke-SqlEstateAudit.ps1` | Read-only estate auditor: HTML/CSV report, `-InstancesFile`, `-OutputPath`, optional Perfmon and config database. |
+| [`checker`](checker) | `Invoke-SqlEstateChecks_v2.ps1` | **(WIP)** Read-only JSON/console health checks across a list of instances — configuration, backups, integrity, Agent jobs. |
 | [`move-database-objects`](move-database-objects) | `shrinkDbObjects.ps1` | Relocates tables, heaps and indexes (including LOB data) onto a target filegroup, preserving constraints. Used to reclaim space after a shrink, or to move objects between filegroups safely. |
 | [`permissions`](permissions) | `sqlPermissions.ps1` | Exports instance-level role memberships and database-level permissions across a list of instances to a filtered, auto-width Excel workbook, then zips it. |
 | [`troubleshooting`](troubleshooting) | `Troubleshooting_Guide.html` | Offline HTML incident runbook for triaging SQL Server under pressure — blocking, deadlocks, tempdb, high CPU, plan regressions, log growth, AG health. |
@@ -103,32 +104,54 @@ Get-SqlPlanInsights -Path ".\Execution plan.xml" -CEMismatchRatio 5 -CEMinRows 5
 
 ---
 
-## SQL Estate Health Check — `Invoke-SqlEstateChecks_v2.ps1`  *(work in progress)*
+## SQL Estate Audit — `Invoke-SqlEstateAudit.ps1`
 
-A **read-only** health check that sweeps an entire estate in one pass. Point it at a list of instances and it inspects each one for the configuration drift, capacity risks and best-practice violations that tend to surface at the worst possible moment — then rolls the findings up into a single self-contained HTML report you can hand to a colleague, attach to a change review, or keep as a point-in-time baseline.
+A **read-only** estate auditor that sweeps a list of SQL Server instances in one pass. Point it at instances (directly, from a file, from a Central Management Server, and/or via discovery) and it inspects configuration drift, backup/integrity currency, capacity, Agent jobs, HA/DR, and day-one triage signals — then writes a CSV, an optional remediation T-SQL script, and a single self-contained HTML report you can hand to a colleague, attach to a change review, or keep as a point-in-time baseline.
 
-It only ever *reads*. There is no `-Execute` switch and nothing to undo — the script makes no changes to any instance or database.
+Default checks only *read*. There is no `-Execute` switch. Optional `-PreferDbatoolsPerfmon` is the exception: it creates a Windows Data Collector Set on the target host, samples it, and removes it.
 
-**Typical checks** *(evolving — see the script for the current set)*
+**Typical checks** *(see the script for the current set)*
 
-- **Instance configuration** — max server memory, MAXDOP, cost threshold for parallelism, optimise-for-ad-hoc and other server settings that drift away from sensible defaults.
-- **Database settings** — recovery model vs. backup reality, page verify (`CHECKSUM`), auto-shrink, auto-close, compatibility level and owner.
-- **Backup currency** — last full / differential / log backup per database, flagging anything outside policy.
-- **Integrity** — most recent successful `DBCC CHECKDB`, flagging databases overdue for a consistency check.
-- **Capacity** — data/log file free space and growth settings, drive headroom.
-- **Agent & jobs** — recently failed jobs and jobs with no failure notification.
+- **Instance configuration** — max server memory, MAXDOP, cost threshold for parallelism, tempdb file layout, and surface-area settings.
+- **Database settings** — page verify (`CHECKSUM`), auto-shrink, auto-close, compatibility level, owner, Query Store, TDE, orphaned users.
+- **Backup currency** — last full / differential / log backup per database, skipping snapshots, restoring/standby copies, and non-preferred AG replicas.
+- **Integrity** — most recent successful `DBCC CHECKDB`, suspect pages, error-log I/O and dump signals.
+- **Capacity** — disk headroom, file MAXSIZE caps, percent autogrowth, files on the OS drive.
+- **Agent & jobs** — failed jobs, missing failure notification, long-running jobs, alerts/operators/mail.
+- **HA/DR** — Availability Group sync state and log-shipping `Status`.
 
-Findings are graded so the report leads with what actually needs attention rather than a flat wall of green ticks.
+Findings are graded High / Medium / Low / Informational / OK so the HTML report leads with what actually needs attention.
 
 ```powershell
 # From an instances.txt file (one instance per line; # comments allowed)
-.\Invoke-SqlEstateChecks_v2.ps1 -InstancesFile .\instances.txt -OutputDir .\out
+.\Invoke-SqlEstateAudit.ps1 -InstancesFile .\instances.txt -OutputPath .\out
 
 # Or pass instances inline
-.\Invoke-SqlEstateChecks_v2.ps1 -Instances "SQL01","SQL02\PROD" -OutputDir .\out
+.\Invoke-SqlEstateAudit.ps1 -SqlInstance "SQL01","SQL02\PROD" -OutputPath .\out
+
+# Optional: SQL auth, self-signed certificates, CMS, Perfmon
+.\Invoke-SqlEstateAudit.ps1 -InstancesFile .\instances.txt -OutputPath .\out -TrustServerCertificate -RunPerfmon -PerfmonMode Quick
 ```
 
-Requires **dbatools**, and read access (typically `VIEW SERVER STATE` plus database-level read) on each instance. Earlier versions are kept in [`checker/archive`](checker/archive) for reference only — run **v2**.
+Requires **dbatools**, PowerShell 5.1+, and read access (typically `VIEW SERVER STATE` plus database-level read) on each instance. Thresholds and check enablement can optionally come from a small configuration database (`-ConfigSqlInstance` / `-ConfigDatabase`). Earlier HTML/console versions are kept in [`checker/archive`](checker/archive) for reference only.
+
+---
+
+## SQL Estate Checks — `Invoke-SqlEstateChecks_v2.ps1`  *(work in progress)*
+
+A lighter **read-only** checker that runs daily health, configuration, and security checks and emits coloured console output plus optional JSON (`-OutputJsonPath`) for a companion visualizer. Estate topology (volume hosts, uptime hosts, log-shipping pairs, thresholds, email) lives in an optional JSON config file.
+
+It only ever *reads*. Check failures (timeouts, permissions) are recorded as Critical results rather than looking healthy.
+
+```powershell
+# Instances as an array, including host,port pairs
+.\Invoke-SqlEstateChecks_v2.ps1 -Instances "SQL01","SQL02\PROD,1433" -OutputJsonPath .\results.json
+
+# With estate config (volumes, hosts, log shipping, email)
+.\Invoke-SqlEstateChecks_v2.ps1 -Instances "SQL-PRD1" -ConfigPath .\estate-config.json -OutputJsonPath .\results.json
+```
+
+Requires **dbatools**. `Update-DbaBuildReference` is opt-in (`-UpdateBuildReference`) so offline runs do not hit the internet on every invocation. Earlier console versions are kept in [`checker/archive`](checker/archive).
 
 ---
 
