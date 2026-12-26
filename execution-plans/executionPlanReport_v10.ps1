@@ -752,7 +752,115 @@ function Get-SqlPlanInsights {
     $o['ThreadAvgRows'] = $avgW
     $o['ThreadSkewMaxAvg'] = $skewMaxAvg
     $o['ThreadSkewMaxMin'] = $skewMaxMin
+
+    # True operator execution count.
+    # Parallel workers each emit ActualExecutions=1 for a single execution, so
+    # summing ActualExecutions across DOP threads inflates Execs (8 threads -> 8).
+    # EstimateRows is already the total across threads for one execution.
+    $execByThread = @{}
+    foreach ($t in @($rt)) {
+      $tid = To-IntOrNull ($t.GetAttribute("Thread"))
+      $ex = To-DoubleOrNull ($t.GetAttribute("ActualExecutions"))
+      if ($tid -eq $null -or $ex -eq $null) { continue }
+      $prev = 0.0
+      if ($execByThread.ContainsKey([int]$tid)) { $prev = [double]$execByThread[[int]$tid] }
+      $execByThread[[int]$tid] = ($prev + [double]$ex)
+    }
+    $workerExecIds = @($execByThread.Keys | Where-Object { $_ -ne 0 -and [double]$execByThread[$_] -gt 0 })
+    $activeExecIds = @($execByThread.Keys | Where-Object { [double]$execByThread[$_] -gt 0 })
+    $isParallelOp = ($par -eq "true" -or $par -eq "1")
+    $effectiveExecs = $null
+    if ($activeExecIds.Count -eq 0) {
+      if ($has['ActualExecutions']) { $effectiveExecs = 0 }
+    } elseif (-not $isParallelOp -or $workerExecIds.Count -le 1) {
+      if ($workerExecIds.Count -eq 1) {
+        $effectiveExecs = [double]$execByThread[$workerExecIds[0]]
+      } elseif ($execByThread.ContainsKey(0)) {
+        $effectiveExecs = [double]$execByThread[0]
+      } else {
+        $effectiveExecs = [double]$execByThread[$activeExecIds[0]]
+      }
+    } else {
+      $workerExecVals = @($workerExecIds | ForEach-Object { [double]$execByThread[$_] })
+      $maxWorkerExec = ($workerExecVals | Measure-Object -Maximum).Maximum
+      $sumWorkerExec = ($workerExecVals | Measure-Object -Sum).Sum
+      if ($maxWorkerExec -le 1) {
+        # One parallel execution spread across DOP workers.
+        $effectiveExecs = 1
+      } else {
+        # Re-executed operator. Inner-side Nested Loops work is partitioned, so
+        # the true count is the sum of worker executions. A parallel operator
+        # re-executed as a unit reports that repeat count on each worker.
+        $innerNl = $false
+        try { $innerNl = [bool](Test-IsNestedLoopsInnerSide $relOpNode) } catch { $innerNl = $false }
+        if ($innerNl) { $effectiveExecs = [double]$sumWorkerExec }
+        else { $effectiveExecs = [double]$maxWorkerExec }
+      }
+    }
+    if ($effectiveExecs -ne $null) {
+      $o['ActualExecutions'] = $effectiveExecs
+      $o['RawActualExecutions'] = $(if ($has['ActualExecutions']) { $sum.ActualExecutions } else { $null })
+    }
+
     return [pscustomobject]$o
+  }
+
+  function Test-IsNestedLoopsInnerSide ($relOpNode) {
+    if (-not $relOpNode) { return $false }
+    $node = $relOpNode
+    while ($node) {
+      $parentRel = $node.ParentNode
+      while ($parentRel -and $parentRel.LocalName -ne 'RelOp') { $parentRel = $parentRel.ParentNode }
+      if (-not $parentRel) { return $false }
+      if ($parentRel.GetAttribute("PhysicalOp") -eq "Nested Loops") {
+        $kids = @()
+        foreach ($d in @($parentRel.SelectNodes(".//sp:RelOp",$nsm))) {
+          $near = $d.ParentNode
+          while ($near -and $near.LocalName -ne 'RelOp') { $near = $near.ParentNode }
+          if ($near -eq $parentRel) { $kids += $d }
+        }
+        if ($kids.Count -ge 2) {
+          $first = $kids[0]
+          if ($relOpNode -eq $first) { return $false }
+          $walk = $relOpNode
+          while ($walk -and $walk -ne $parentRel) {
+            if ($walk -eq $first) { return $false }
+            $walk = $walk.ParentNode
+          }
+          return $true
+        }
+      }
+      $node = $parentRel
+    }
+    return $false
+  }
+
+  function Get-OperatorExecutionMode ($relOpNode) {
+    if (-not $relOpNode) { return $null }
+    $actual = $relOpNode.GetAttribute("ActualExecutionMode")
+    if (-not [string]::IsNullOrWhiteSpace($actual)) { return $actual }
+    $rtMode = $relOpNode.SelectNodes("./sp:RunTimeInformation/sp:RunTimeCountersPerThread",$nsm)
+    foreach ($t in @($rtMode)) {
+      $m = $t.GetAttribute("ActualExecutionMode")
+      if (-not [string]::IsNullOrWhiteSpace($m)) { return $m }
+    }
+    $est = $relOpNode.GetAttribute("EstimatedExecutionMode")
+    if (-not [string]::IsNullOrWhiteSpace($est)) { return $est }
+    $legacy = $relOpNode.GetAttribute("ExecutionMode")
+    if (-not [string]::IsNullOrWhiteSpace($legacy)) { return $legacy }
+    return $null
+  }
+
+  function Get-RowEstTotal ($row) {
+    if ($row -and $row.EstRowsTotal -ne $null -and $row.EstRowsTotal -ne '') { return [double]$row.EstRowsTotal }
+    if ($row -and $row.EstRows -ne $null -and $row.EstRows -ne '') { return [double]$row.EstRows }
+    return $null
+  }
+
+  function Format-RowsVsEstTotal ($actRows, $row) {
+    $estTotal = Get-RowEstTotal $row
+    if ($actRows -eq $null -or $actRows -eq '' -or $estTotal -eq $null -or [double]$estTotal -eq 0) { return '' }
+    return (F3 (([double]$actRows) / [double]$estTotal))
   }
 
   # Returns $true when the first argument of $fnName(...) in $expr is a column reference
@@ -1396,7 +1504,7 @@ function Get-SqlPlanInsights {
         if ($readOps -notcontains $physical) { $rowsRead = $null }
       }
 
-      $execMode = $op.GetAttribute("ExecutionMode")
+      $execMode = Get-OperatorExecutionMode $op
       $actualJoinType = $null
       $adaptive = $op.SelectSingleNode("./sp:AdaptiveJoin",$nsm)
       if ($adaptive) { $actualJoinType = $adaptive.GetAttribute("ActualJoinType") }
@@ -3674,8 +3782,8 @@ else {
   @{ n = 'EstRows'; e = { F0 $_.EstRows } },
   @{ n = 'ActOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '') { F0 $_.ActRowsOut } else { '' } } },
   @{ n = 'ActWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '') { F0 $_.ActRowsWork } else { '' } } },
-  @{ n = 'RatioOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsOut) / ([double]$_.EstRows)) } else { '' } } },
-  @{ n = 'RatioWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsWork) / ([double]$_.EstRows)) } else { '' } } },
+  @{ n = 'RatioOut'; e = { Format-RowsVsEstTotal $_.ActRowsOut $_ } },
+  @{ n = 'RatioWork'; e = { Format-RowsVsEstTotal $_.ActRowsWork $_ } },
   @{ n = 'RowsRead'; e = { F0 $_.RowsRead } },
   @{ n = 'Execs'; e = { F0 $_.Execs } },
   @{ n = 'Access'; e = { $_.Access } },
@@ -3710,8 +3818,8 @@ else {
     @{ n = 'EstRows'; e = { F0 $_.EstRows } },
     @{ n = 'ActOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '') { F0 $_.ActRowsOut } else { '' } } },
     @{ n = 'ActWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '') { F0 $_.ActRowsWork } else { '' } } },
-    @{ n = 'RatioOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsOut) / ([double]$_.EstRows)) } else { '' } } },
-    @{ n = 'RatioWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsWork) / ([double]$_.EstRows)) } else { '' } } },
+    @{ n = 'RatioOut'; e = { Format-RowsVsEstTotal $_.ActRowsOut $_ } },
+    @{ n = 'RatioWork'; e = { Format-RowsVsEstTotal $_.ActRowsWork $_ } },
     @{ n = 'RowsRead'; e = { F0 $_.RowsRead } },
     @{ n = 'Execs'; e = { F0 $_.Execs } },
     @{ n = 'Access'; e = { $_.Access } },
@@ -4342,8 +4450,8 @@ Write-Host ""
       @{ n = 'EstRows'; e = { F0 $_.EstRows } },
       @{ n = 'ActOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '') { F0 $_.ActRowsOut } else { '' } } },
       @{ n = 'ActWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '') { F0 $_.ActRowsWork } else { '' } } },
-      @{ n = 'RatioOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsOut) / ([double]$_.EstRows)) } else { '' } } },
-      @{ n = 'RatioWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsWork) / ([double]$_.EstRows)) } else { '' } } },
+      @{ n = 'RatioOut'; e = { Format-RowsVsEstTotal $_.ActRowsOut $_ } },
+      @{ n = 'RatioWork'; e = { Format-RowsVsEstTotal $_.ActRowsWork $_ } },
       @{ n = 'RatioBest'; e = { if ($_.Ratio -eq [double]::PositiveInfinity) { "inf" } else { F3 $_.Ratio } } },
       @{ n = 'EstCost'; e = { F2 $_.EstCost } },
       @{ n = 'Access'; e = { $_.Access } },
@@ -4439,8 +4547,10 @@ Write-Host ""
           }
         }
 
-        $ratioOutTxt = if ($n.ActRowsOut -ne $null -and $n.EstRows -ne $null -and [double]$n.EstRows -ne 0) { F3 (([double]$n.ActRowsOut) / ([double]$n.EstRows)) } else { 'n/a' }
-        $ratioWorkTxt = if ($n.ActRowsWork -ne $null -and $n.EstRows -ne $null -and [double]$n.EstRows -ne 0) { F3 (([double]$n.ActRowsWork) / ([double]$n.EstRows)) } else { 'n/a' }
+        $ratioOutTxt = Format-RowsVsEstTotal $n.ActRowsOut $n
+        if ([string]::IsNullOrWhiteSpace($ratioOutTxt)) { $ratioOutTxt = 'n/a' }
+        $ratioWorkTxt = Format-RowsVsEstTotal $n.ActRowsWork $n
+        if ([string]::IsNullOrWhiteSpace($ratioWorkTxt)) { $ratioWorkTxt = 'n/a' }
         Write-Host ("RatioOut           : {0}" -f $ratioOutTxt)
         Write-Host ("RatioWork          : {0}" -f $ratioWorkTxt)
 
