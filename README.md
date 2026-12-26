@@ -15,7 +15,7 @@ Two principles run through all of it:
 
 | Folder | Tool | What it does |
 | --- | --- | --- |
-| [`plan-visualizer`](plan-visualizer) | `plan_visualizer_v4.html` | Single-file, offline execution-plan viewer. Drag in a `.sqlplan` or a JSON bundle from the analyzer and get an interactive diagram, cost/cardinality grid, and a tuning-insights panel. |
+| [`plan-visualizer`](plan-visualizer) | [`plan_visualizer_v4.html`](plan-visualizer/plan_visualizer_v4.html) | Single-file, offline execution-plan viewer. Drag in a `.sqlplan` or a JSON bundle from the analyzer and get an interactive diagram, operator grid, Est vs Actual comparison, and a tuning-insights panel. See [`plan-visualizer/README.md`](plan-visualizer/README.md). |
 | [`execution-plans`](execution-plans) | `executionPlanReport_v10.ps1` (`Get-SqlPlanInsights`) | Parses ShowPlan XML like an automated tuning consultant — CE mismatches, TempDB spills, SARGability violations, implicit conversions, parameter-sniffing risk — and can augment it with live Query Store / index telemetry. |
 | [`execution-plans`](execution-plans) | `Invoke-SqlPerformanceTriage.ps1` | Live triage: `sp_whoisactive` + Query Store + `Get-SqlPlanInsights` on captured plans. |
 | [`execution-plans`](execution-plans) | `BeastQuery.sql` | Deliberately pathological StackOverflow2013 procedure used to exercise the analyzer. |
@@ -54,13 +54,14 @@ The bundle carries the plan XML *plus* the analyzer's findings, live index/stati
 
 ## Plan Visualizer (`plan_visualizer_v4.html`)
 
-A single, dependency-free HTML file. Open it in any modern browser — no install, no build step, no server. It reads either a raw `.sqlplan` / `SHOWPLAN_XML` document or a `sqlplan-insights` JSON bundle produced by `Get-SqlPlanInsights`.
+A single, dependency-free HTML file. Open it in any modern browser — no install, no build step, no server. Drag and drop (or open / paste) a raw `.sqlplan` / `SHOWPLAN_XML` document or a `sqlplan-insights/1` JSON bundle produced by `Get-SqlPlanInsights`. Full usage notes, controls, and the archive policy are in [`plan-visualizer/README.md`](plan-visualizer/README.md).
 
 **What you get**
 
-- **Interactive operator diagram** — operators coloured by cost (green → amber → red), arrow thickness proportional to row counts, cardinality-skew warnings flagged inline. Click any node to inspect its costs, cardinality, predicates and warnings.
-- **Cost / cardinality grid** — every operator with estimated vs. actual rows, execution counts and the estimate ratio, sortable, with per-statement chips.
-- **Tuning insights panel** — TempDB spills, SARGability signals, merged missing-index suggestions, and (when a JSON bundle is supplied) live statistics, stale-stats candidates, multi-column statistics opportunities and Query Store regressions.
+- **Interactive operator diagram** — operators coloured by cost (green → amber → red), arrow thickness proportional to row counts, cardinality-skew warnings flagged inline. Wheel-zoom and drag-to-pan; click any node to inspect costs, cardinality, predicates, spills, and warnings.
+- **Operator grid** — every operator with estimated **total** rows (`EstimateRows × EstimateExecutions`), actual rows, execution counts, CPU, elapsed time and reads. Sortable, with per-statement chips.
+- **Est vs Actual** — the same estimated-total vs actual-total comparison, ranked by mismatch ratio.
+- **Tuning insights panel** — TempDB spills (pages and MB), SARGability and parameter-sniffing signals, merged missing-index suggestions, and (when a JSON bundle is supplied) the analyzer summary plus live statistics, stale-stats candidates, multi-column statistics opportunities and Query Store regressions.
 
 Get a plan out of SSMS with right-click → **Save Execution Plan As…**.
 

@@ -168,6 +168,14 @@
   .card .cf .err{flex:1;color:var(--bad);font-size:12px}
   .hint{font-size:11px;color:var(--faint);margin-top:8px;line-height:1.5}
 
+  /* drag-and-drop + canvas pan */
+  body.drop-active::after{content:'Drop a .sqlplan, .xml, or plan.json bundle to visualise';
+    position:fixed;inset:14px;z-index:60;pointer-events:none;display:flex;align-items:center;justify-content:center;
+    border:2px dashed var(--accent);border-radius:14px;background:#0d1117d9;color:var(--ink);
+    font-size:16px;font-weight:600;letter-spacing:.2px;box-shadow:inset 0 0 0 1px #58a6ff55}
+  .scroll.panning{cursor:grabbing;user-select:none}
+  .scroll.pan-ready{cursor:grab}
+
   /* node tooltip on diagram */
   .node-g{cursor:pointer}
   .node-g:hover .node-box{stroke:var(--accent)}
@@ -226,7 +234,7 @@
           <button class="cmbtn" data-cm="mem">memory</button>
         </div>
         <div><i id="legGrad" style="background:linear-gradient(90deg,#3fb950,#d29922,#f85149)"></i> <span id="legTxt">estimated cost (low→high)</span></div>
-        <div>arrow thickness ∝ rows · click a node for details</div>
+        <div>arrow thickness ∝ rows · click a node for details · wheel zoom · drag to pan</div>
       </div>
       <div class="zoombar">
         <button id="zout">−</button><button id="zfit">Fit</button><button id="z100">100%</button><button id="zin">+</button>
@@ -245,7 +253,7 @@
       <div class="ch"><h2>Open an execution plan</h2><p>Paste a <code>.sqlplan</code> / SHOWPLAN_XML document, or a <code>sqlplan-insights</code> JSON bundle from the PowerShell analyzer.</p></div>
       <div class="cb">
         <textarea id="ta" placeholder="&lt;ShowPlanXML ...&gt;   — or —   { &quot;schema&quot;: &quot;sqlplan-insights/1&quot;, &quot;planXml&quot;: &quot;...&quot;, &quot;dbInspection&quot;: { ... } }"></textarea>
-        <div class="hint">From SSMS: right-click the plan → <b>Save Execution Plan As…</b>. For live-database augmentation (index/stat inventory, stale stats, missing-index coverage, Query Store regressions), run <code>Get-SqlPlanInsights -InspectDatabase -OutFile plan.json</code> and open the resulting JSON here. Everything runs locally — nothing is uploaded, and this page never connects to a database.</div>
+        <div class="hint">From SSMS: right-click the plan → <b>Save Execution Plan As…</b>. You can also drag a <code>.sqlplan</code> or <code>plan.json</code> onto this page. For live-database augmentation (index/stat inventory, stale stats, missing-index coverage, Query Store regressions), run <code>Get-SqlPlanInsights -InspectDatabase -OutFile plan.json</code> and open the resulting JSON here. Everything runs locally — nothing is uploaded, and this page never connects to a database.</div>
       </div>
       <div class="cf"><span class="err" id="err"></span><button id="btnSample2">Serial sample</button><button id="btnSample3">Parallel sample</button><button id="btnSample4">Augmented sample</button><button class="primary" id="btnParse">Visualize</button></div>
     </div>
@@ -319,7 +327,68 @@ function childRelOps(el){
   return out;
 }
 function num(el,a){const v=el&&el.getAttribute(a);return v==null||v===''?null:Number(v);}
-
+function parentRelOp(relOp){
+  let p=relOp&&relOp.parentElement;
+  while(p&&p.localName!=='RelOp')p=p.parentElement;
+  return p;
+}
+// Inner side of Nested Loops: work is partitioned across workers, so re-exec counts sum.
+function isNestedLoopsInnerSide(relOp){
+  let node=relOp;
+  while(node){
+    const parent=parentRelOp(node);
+    if(!parent)return false;
+    if((parent.getAttribute('PhysicalOp')||'')==='Nested Loops'){
+      const kids=childRelOps(parent);
+      if(kids.length>=2){
+        if(relOp===kids[0])return false;
+        let walk=relOp;
+        while(walk&&walk!==parent){
+          if(walk===kids[0])return false;
+          walk=parentRelOp(walk);
+        }
+        return true;
+      }
+    }
+    node=parent;
+  }
+  return false;
+}
+function aggregateThreads(list){
+  const by={};
+  for(const t of list){
+    if(t.thread==null)continue;
+    const id=t.thread;
+    if(!by[id])by[id]={thread:id,rows:0,exec:null,cpu:null};
+    by[id].rows+=(t.rows||0);
+    if(t.exec!=null)by[id].exec=(by[id].exec||0)+t.exec;
+    if(t.cpu!=null)by[id].cpu=(by[id].cpu||0)+t.cpu;
+  }
+  return Object.values(by).sort((a,b)=>a.thread-b.thread);
+}
+// Match executionPlanReport_v10 Get-RunTimeSum: do not sum ActualExecutions across DOP workers.
+function effectiveExecutions(relOp,threads,parallel){
+  const execByThread={};
+  for(const t of threads){
+    if(t.thread==null||t.exec==null)continue;
+    execByThread[t.thread]=(execByThread[t.thread]||0)+t.exec;
+  }
+  const ids=Object.keys(execByThread).map(Number);
+  const workerIds=ids.filter(id=>id!==0&&execByThread[id]>0);
+  const activeIds=ids.filter(id=>execByThread[id]>0);
+  if(!ids.length)return null;
+  if(!activeIds.length)return 0;
+  if(!parallel||workerIds.length<=1){
+    if(workerIds.length===1)return execByThread[workerIds[0]];
+    if(execByThread[0]!=null)return execByThread[0];
+    return execByThread[activeIds[0]];
+  }
+  const workerVals=workerIds.map(id=>execByThread[id]);
+  const maxW=Math.max(...workerVals);
+  const sumW=workerVals.reduce((a,b)=>a+b,0);
+  if(maxW<=1)return 1;
+  return isNestedLoopsInnerSide(relOp)?sumW:maxW;
+}
 function buildNode(relOp){
   const n={
     nodeId:relOp.getAttribute('NodeId'),
@@ -338,7 +407,7 @@ function buildNode(relOp){
     actualRows:null,actualExec:null,actualMode:'',
     actualCPU:null,actualElapsed:null,actualReads:null,threads:[],
     rowsRead:null,rebinds:null,rewinds:null,joinPred:null,manyToMany:false,bitmap:false,spill:null,
-    memFracIn:null,memFracOut:null,
+    memFracIn:null,memFracOut:null,actualJoinType:'',
     children:[]
   };
   // object
@@ -353,27 +422,36 @@ function buildNode(relOp){
   // predicates
   for(const p of scoped(relOp,'Predicate')){const s=firstScalar(p);if(s)n.preds.push(s);}
   for(const sp of scoped(relOp,'SeekPredicates')){for(const so of scoped(sp,'ScalarOperator')){if(so.getAttribute('ScalarString'))n.seeks.push(so.getAttribute('ScalarString'));}}
-  // warnings (+ spill detail)
+  // warnings (+ spill detail). ShowPlan uses SpillLevel / WritesToTempDb / ReadsFromTempDb (8 KB pages).
   for(const w of scoped(relOp,'Warnings')){
-    if(w.getAttribute('NoJoinPredicate')==='true')n.warnings.push({lvl:'bad',t:'No join predicate (Cartesian product)'});
+    if(w.getAttribute('NoJoinPredicate')==='true'||w.getAttribute('NoJoinPredicate')==='1')n.warnings.push({lvl:'bad',t:'No join predicate (Cartesian product)'});
+    if(w.getAttribute('UnmatchedIndexes')==='true'||w.getAttribute('UnmatchedIndexes')==='1')n.warnings.push({lvl:'warn',t:'UnmatchedIndexes — parameterization or indexed-view matching did not line up with available indexes'});
     for(const cn of scoped(w,'ColumnsWithNoStatistics'))n.warnings.push({lvl:'warn',t:'Columns with no statistics'});
+    for(const um of scoped(w,'UnmatchedIndexes'))n.warnings.push({lvl:'warn',t:'UnmatchedIndexes'+(um.getAttribute('Parameterization')?' ('+um.getAttribute('Parameterization')+')':'')});
     for(const pc of scoped(w,'PlanAffectingConvert'))n.warnings.push({lvl:'warn',t:'Implicit conversion affecting cardinality: '+(pc.getAttribute('Expression')||'')});
-    // any element whose local name mentions "spill"
     (function scan(el){for(const c of el.children){const ln=(c.localName||'').toLowerCase();
-      if(ln.includes('spill')){const pg=num(c,'SpilledPages'),lv=num(c,'SpillLevel');
-        n.spill=n.spill||{pages:0,level:0,names:[]};
+      if(ln.includes('spill')){
+        const lv=num(c,'SpillLevel');
+        const writes=num(c,'WritesToTempDb'), reads=num(c,'ReadsFromTempDb');
+        const legacy=num(c,'SpilledPages');
+        n.spill=n.spill||{pages:0,level:0,writes:0,reads:0,names:[]};
         if(!n.spill.names.includes(c.localName))n.spill.names.push(c.localName);
-        if(pg!=null&&pg>n.spill.pages)n.spill.pages=pg;
+        if(writes!=null&&writes>n.spill.writes)n.spill.writes=writes;
+        if(reads!=null&&reads>n.spill.reads)n.spill.reads=reads;
+        const pg=Math.max(n.spill.writes||0,n.spill.reads||0,legacy||0);
+        if(pg>n.spill.pages)n.spill.pages=pg;
         if(lv!=null&&lv>n.spill.level)n.spill.level=lv;
-        n.warnings.push({lvl:'bad',t:'Spill to tempdb'+(lv!=null?' (level '+lv+')':'')});}
+        const mb=n.spill.pages>0?(n.spill.pages*8/1024):0;
+        n.warnings.push({lvl:'bad',t:'Spill to tempdb'+(n.spill.level?' (level '+n.spill.level+')':'')+(n.spill.pages?' · '+n.spill.pages.toLocaleString()+' pages (~'+mb.toFixed(1)+' MB)':'')});
+      }
       scan(c);}})(w);
-    if(w.getAttribute('SpillOccurred')==='true'){n.spill=n.spill||{pages:0,level:0,names:['SpillOccurred']};}
+    if(w.getAttribute('SpillOccurred')==='true'){n.spill=n.spill||{pages:0,level:0,writes:0,reads:0,names:['SpillOccurred']};}
   }
-  // runtime (actual)
+  // runtime (actual) — sum rows/CPU/reads across threads; executions follow v10 (not summed across DOP workers)
+  const rawThreads=[];
   for(const rt of scoped(relOp,'RunTimeCountersPerThread')){
     const r=num(rt,'ActualRows')||0, ex=num(rt,'ActualExecutions');
     n.actualRows=(n.actualRows||0)+r;
-    if(ex!=null)n.actualExec=(n.actualExec||0)+ex;
     n.actualMode=rt.getAttribute('ActualExecutionMode')||n.actualMode;
     const cpu=num(rt,'ActualCPUms'),el=num(rt,'ActualElapsedms'),rd=num(rt,'ActualLogicalReads');
     const rr=num(rt,'ActualRowsRead'),rb=num(rt,'ActualRebinds'),rw=num(rt,'ActualRewinds');
@@ -383,8 +461,10 @@ function buildNode(relOp){
     if(rr!=null)n.rowsRead=(n.rowsRead||0)+rr;
     if(rb!=null)n.rebinds=(n.rebinds||0)+rb;
     if(rw!=null)n.rewinds=(n.rewinds||0)+rw;
-    n.threads.push({thread:num(rt,'Thread'),rows:r,exec:ex,cpu:cpu});
+    rawThreads.push({thread:num(rt,'Thread'),rows:r,exec:ex,cpu:cpu});
   }
+  n.threads=aggregateThreads(rawThreads);
+  n.actualExec=effectiveExecutions(relOp,n.threads,n.parallel);
   // RowsRead only meaningful on access operators (per the analyzer)
   if(n.rowsRead!=null && !/Index Scan|Index Seek|Table Scan|Key Lookup|RID Lookup/i.test(n.phys)) n.rowsRead=null;
   // per-operator share of the query memory grant (emitted on memory-consuming iterators: Sort, Hash, Window Aggregate, etc.)
@@ -392,6 +472,16 @@ function buildNode(relOp){
   if(mf){n.memFracIn=num(mf,'Input');n.memFracOut=num(mf,'Output');}
   // join predicate (probe residual / nested-loops predicate / merge residual)
   const hash=scoped(relOp,'ProbeResidual')[0]; if(hash)n.joinPred=firstScalar(hash);
+  if(!n.joinPred){
+    const nl=scoped(relOp,'NestedLoops')[0];
+    if(nl){const pr=scoped(nl,'Predicate')[0]; if(pr)n.joinPred=firstScalar(pr);}
+  }
+  if(!n.joinPred){
+    const mj=scoped(relOp,'Merge')[0];
+    if(mj){const rs=scoped(mj,'Residual')[0]; if(rs)n.joinPred=firstScalar(rs);}
+  }
+  const aj=scoped(relOp,'AdaptiveJoin')[0];
+  if(aj)n.actualJoinType=aj.getAttribute('ActualJoinType')||'';
   // many-to-many merge
   const mrg=scoped(relOp,'Merge')[0]; if(mrg && (mrg.getAttribute('ManyToMany')==='1'||mrg.getAttribute('ManyToMany')==='true'))n.manyToMany=true;
   // bitmap / index intersection
@@ -432,6 +522,38 @@ function parseMissingIndexes(qp){
   return res;
 }
 
+function statementQueryPlan(st){
+  for(const c of st.children){
+    if(c.localName==='QueryPlan')return c;
+    if(c.localName==='Condition'){
+      for(const cc of c.children){if(cc.localName==='QueryPlan')return cc;}
+    }
+    if(c.localName==='CursorPlan'){
+      const qp=firstLocal(c,'QueryPlan');
+      if(qp)return qp;
+    }
+  }
+  return null;
+}
+function parseParameters(st){
+  const out=[];
+  const lists=localQ(st,'ParameterList');
+  const scope=lists[0]||st;
+  for(const c of localQ(scope,'ColumnReference')){
+    const name=c.getAttribute('Column')||c.getAttribute('Parameter')||'';
+    if(!name)continue;
+    const compiled=c.getAttribute('ParameterCompiledValue');
+    const runtime=c.getAttribute('ParameterRuntimeValue');
+    if(compiled==null&&runtime==null&&!c.getAttribute('ParameterDataType')&&!c.getAttribute('ParameterType'))continue;
+    out.push({
+      name,
+      type:c.getAttribute('ParameterDataType')||c.getAttribute('ParameterType')||'',
+      compiled:compiled||'',
+      runtime:runtime||''
+    });
+  }
+  return out;
+}
 function parsePlan(xml){
   xml=xml.replace(/^\uFEFF/,'').replace(/<\?xml[^>]*\?>/i,'').trim();
   const doc=new DOMParser().parseFromString(xml,'text/xml');
@@ -442,12 +564,14 @@ function parsePlan(xml){
   const version=sp.getAttribute('Version'),build=sp.getAttribute('Build');
   let isActual=false;
   const statements=[];
-  for(const st of localQ(doc,'StmtSimple')){
-    const qp=firstLocal(st,'QueryPlan');
-    const top=qp?childRelOps(qp)[0]:childRelOps(st)[0];
+  const stmtEls=[...localQ(doc,'StmtSimple'),...localQ(doc,'StmtCond'),...localQ(doc,'StmtCursor')];
+  for(const st of stmtEls){
+    const qp=statementQueryPlan(st);
+    const top=qp?childRelOps(qp)[0]:null;
     if(!top)continue;
     const rootRel=buildNode(top);
-    const stype=st.getAttribute('StatementType')||'SELECT';
+    const kind=st.localName||'StmtSimple';
+    const stype=st.getAttribute('StatementType')||(kind==='StmtCursor'?'CURSOR':kind==='StmtCond'?'COND':'SELECT');
     // synthetic statement node
     const synth={nodeId:'',phys:stype,log:'',subtree:rootRel.subtree,ownCost:0,
       estRows:rootRel.estRows,actualRows:rootRel.actualRows,children:[rootRel],
@@ -474,11 +598,15 @@ function parsePlan(xml){
     }
     // parameter-sensitive plan (dispatcher) detection
     const psp=!!firstLocal(st,'Dispatcher')||localQ(st,'ParameterSensitivePredicate').length>0;
+    const params=parseParameters(st);
+    const dop=qp?num(qp,'DegreeOfParallelism'):null;
+    const unmatched=!!(qp&&(qp.getAttribute('UnmatchedIndexes')==='1'||qp.getAttribute('UnmatchedIndexes')==='true'))
+      ||localQ(st,'UnmatchedIndexes').length>0;
     statements.push({
       type:stype,
-      text:(st.getAttribute('StatementText')||'').trim(),
+      text:(st.getAttribute('StatementText')||'').trim()||(kind==='StmtCursor'?(st.getAttribute('CursorName')||'Cursor'):''),
       subtree:num(st,'StatementSubTreeCost')||rootRel.subtree||0,
-      root:synth,memGrant,timeStats,waits,statsUsage,missing,pacs,psp
+      root:synth,memGrant,timeStats,waits,statsUsage,missing,pacs,psp,params,dop,unmatched,kind
     });
   }
   if(!statements.length)throw new Error('No statements with a query plan were found in this document.');
@@ -560,7 +688,7 @@ function applyColorChrome(ctx){
 }
 
 /* ---------- state ---------- */
-let PLAN=null,STMT=null,SCALE=1,SELID=null,SORT={key:'cost',dir:-1},COLORMODE='est';
+let PLAN=null,STMT=null,SCALE=1,SELID=null,SORT={key:'cost',dir:-1},COLORMODE='est',PAN_MOVED=false;
 
 function setSummary(){
   if(!PLAN){$('summary').innerHTML='';return;}
@@ -568,6 +696,7 @@ function setSummary(){
   $('summary').innerHTML=`${b}
     <span>cost <b>${(STMT.subtree||0).toFixed(4)}</b></span>
     <span>operators <b>${allNodes(STMT.root).length-1}</b></span>
+    ${STMT.dop!=null?`<span>DOP <b>${STMT.dop}</b></span>`:''}
     ${PLAN.version?`<span>SQL build <b>${PLAN.build||PLAN.version}</b></span>`:''}`;
 }
 
@@ -606,7 +735,7 @@ function renderDiagram(){
     const sub=n.obj?objShort(n.obj):(n.log&&n.log!==n.phys?n.log:'');
     const rowsTxt=fmt(n.statement?(n.actualRows??n.estRows):(n.actualRows??n.estRows));
     const skew=skewFlag(n);
-    boxes+=`<g class="node-g ${sel?'sel':''} ${hot?'hot':''}" data-id="${n.nodeId}" transform="translate(${n.x},${n.y-NH/2})">
+    boxes+=`<g class="node-g ${sel?'sel':''} ${hot?'hot':''}" data-id="${esc(n.nodeId)}" transform="translate(${n.x},${n.y-NH/2})">
       <rect class="node-box" width="${NW}" height="${NH}" rx="7"/>
       <g transform="translate(8,9)">${iconSVG(n.phys,24)}</g>
       ${n.parallel?`<g transform="translate(${NW-22},7)">${iconSVG('Parallelism',14)}</g>`:''}
@@ -620,15 +749,25 @@ function renderDiagram(){
   svg.setAttribute('viewBox',`0 0 ${size.w} ${size.h}`);
   svg.style.width=(size.w*SCALE)+'px';svg.style.height=(size.h*SCALE)+'px';
   svg.innerHTML=edges+boxes;
-  svg.querySelectorAll('.node-g').forEach(g=>g.addEventListener('click',()=>selectNode(g.getAttribute('data-id'))));
+  svg.querySelectorAll('.node-g').forEach(g=>g.addEventListener('click',e=>{if(PAN_MOVED){e.preventDefault();return;}selectNode(g.getAttribute('data-id'));}));
 }
 function objShort(o){if(!o)return'';const t=(o.table||'').replace(/[\[\]]/g,'');const i=(o.index||'').replace(/[\[\]]/g,'');return i?`${t}.${i}`:t;}
 function estTotal(n){if(n.estRows==null)return null;return n.estRows*(n.estExec==null?1:n.estExec);}
 function rowRatio(n){const et=estTotal(n);if(et==null||n.actualRows==null)return null;const hi=Math.max(et,n.actualRows),lo=Math.max(1,Math.min(et,n.actualRows));return hi/lo;}
 function skewFlag(n){if(n.statement)return false;const r=rowRatio(n);return r!=null&&r>=10;}
 function clip(s,n){s=s||'';return s.length>n?s.slice(0,n-1)+'…':s;}
-function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function esc(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function fmt(n){if(n==null)return'—';if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'k';return Math.round(n).toLocaleString();}
+function fmtId(n){if(n==null||n==='')return'—';return String(n);}
+function fmtRatio(r){if(r==null)return'—';if(!isFinite(r))return'∞';return r.toFixed(1)+'×';}
+function spillLabel(sp){
+  if(!sp)return'';
+  const bits=['tempdb'];
+  if(sp.level)bits.push('level '+sp.level);
+  if(sp.pages){const mb=(sp.pages*8/1024);bits.push(sp.pages.toLocaleString()+' pages (~'+mb.toFixed(1)+' MB)');}
+  if(sp.writes||sp.reads)bits.push((sp.writes||0).toLocaleString()+' written / '+(sp.reads||0).toLocaleString()+' read');
+  return bits.join(' · ');
+}
 
 /* ---------- details ---------- */
 function findNode(id){return allNodes(STMT.root).find(n=>n.nodeId===id||(id===''&&n.statement));}
@@ -638,8 +777,13 @@ function renderDetails(n){
   if(!n){$('sideBody').innerHTML='<div class="ph">Select an operator.</div>';return;}
   const total=STMT.root.subtree||1;
   const cp=((n.ownCost||0)/total*100);
+  const modeBits=[];
+  if(n.actualMode)modeBits.push('actual '+n.actualMode);
+  if(n.mode&&n.mode!==n.actualMode)modeBits.push('est. '+n.mode);
+  else if(n.mode&&!n.actualMode)modeBits.push(n.mode+' mode');
+  if(n.actualJoinType)modeBits.push('join '+n.actualJoinType);
   let h=`<div class="det-h"><div class="ico">${iconSVG(n.phys,30)}</div>
-    <div><div class="t1">${esc(n.phys)}</div><div class="t2">${esc(n.log||(n.statement?'Statement':''))}${n.parallel?' · parallel':''}${n.mode?' · '+n.mode+' mode':''}</div></div></div>`;
+    <div><div class="t1">${esc(n.phys)}</div><div class="t2">${esc(n.log||(n.statement?'Statement':''))}${n.parallel?' · parallel':''}${modeBits.length?' · '+esc(modeBits.join(' · ')):''}</div></div></div>`;
 
   if(n.obj){h+=`<div class="det-sec"><h4>Object</h4><div class="kv">
     ${row('Table',esc((n.obj.table||'').replace(/[\[\]]/g,'')))}
@@ -667,7 +811,7 @@ function renderDetails(n){
       ${n.memFracOut!=null?row('Grant fraction (out)',(n.memFracOut*100).toFixed(1)+'%'):''}
       ${n.memFracIn!=null?row('Grant fraction (in)',(n.memFracIn*100).toFixed(1)+'%'):''}
       ${kb>0?row('Approx. grant share',kb>=1024?(kb/1024).toFixed(1)+' MB':Math.round(kb)+' KB'):''}
-      ${n.spill?row('Spill','tempdb'+(n.spill.level?' (level '+n.spill.level+')':'')+(n.spill.pages?' · '+n.spill.pages.toLocaleString()+' pages':''),true):''}
+      ${n.spill?row('Spill',esc(spillLabel(n.spill)),true):''}
     </div></div>`;
   }
 
@@ -691,22 +835,34 @@ function renderDetails(n){
     </div></div>`;
   }
 
-  const th=(n.threads||[]).filter(t=>t.thread!=null);
-  if(th.length>1){
-    const rws=th.map(t=>t.rows),mx=Math.max(...rws,1),sum=rws.reduce((a,b)=>a+b,0),avg=sum/th.length,imbal=mx/Math.max(1,avg);
-    h+=`<div class="det-sec"><h4>Per-thread rows · DOP ${th.length}</h4>`;
-    for(const t of th){const w=(t.rows/mx*100).toFixed(0),hot=t.rows>avg*1.5;
+  const allTh=(n.threads||[]).filter(t=>t.thread!=null);
+  const workers=allTh.filter(t=>t.thread!==0);
+  const coord=allTh.find(t=>t.thread===0);
+  const bars=workers.length?workers:allTh;
+  if(bars.length>1||(coord&&workers.length)){
+    const rws=bars.map(t=>t.rows),mx=Math.max(...rws,1),sum=rws.reduce((a,b)=>a+b,0),avg=bars.length?sum/bars.length:0,imbal=avg>0?mx/avg:1;
+    const dopShown=(STMT&&STMT.dop!=null&&workers.length>1)?STMT.dop:(workers.length||bars.length);
+    h+=`<div class="det-sec"><h4>Per-thread rows · DOP ${dopShown}</h4>`;
+    if(coord&&workers.length){
+      h+=`<div style="display:flex;align-items:center;gap:8px;margin:3px 0;font-family:var(--mono);font-size:11px;color:var(--faint)">
+        <span style="width:72px">Thr 0 · coord</span>
+        <span style="flex:1"></span>
+        <span style="width:56px;text-align:right">${fmt(coord.rows)}</span></div>`;
+    }
+    for(const t of bars){const w=(t.rows/mx*100).toFixed(0),hot=t.rows>avg*1.5;
       h+=`<div style="display:flex;align-items:center;gap:8px;margin:3px 0;font-family:var(--mono);font-size:11px">
-        <span style="color:var(--faint);width:42px">Thr ${t.thread}</span>
+        <span style="color:var(--faint);width:72px">Thr ${t.thread}</span>
         <span style="flex:1;height:11px;background:#0b0f14;border-radius:3px;overflow:hidden">
           <span style="display:block;height:100%;width:${w}%;background:${hot?'var(--bad)':'var(--accent)'}"></span></span>
         <span style="width:56px;text-align:right">${fmt(t.rows)}</span></div>`;}
-    if(imbal>1.5)h+=`<div class="wbox warn" style="margin-top:6px">Uneven distribution — busiest thread carries ${imbal.toFixed(1)}× the average. Skewed work assignment limits the benefit of going parallel.</div>`;
+    if(bars.length>1&&imbal>1.5)h+=`<div class="wbox warn" style="margin-top:6px">Uneven distribution — busiest thread carries ${imbal.toFixed(1)}× the average. Skewed work assignment limits the benefit of going parallel.</div>`;
     h+=`</div>`;
   }
 
   if(n.seeks.length)h+=`<div class="det-sec"><h4>Seek predicate</h4><div class="codeblk">${esc(n.seeks.join('\n'))}</div></div>`;
   if(n.preds.length)h+=`<div class="det-sec"><h4>Predicate</h4><div class="codeblk">${esc(n.preds.join('\n'))}</div></div>`;
+  if(n.joinPred)h+=`<div class="det-sec"><h4>Join predicate</h4><div class="codeblk">${esc(n.joinPred)}</div></div>`;
+  if(n.actualJoinType)h+=`<div class="det-sec"><h4>Adaptive join</h4><div class="kv">${row('Actual join type',esc(n.actualJoinType))}</div></div>`;
   if(n.outputs.length)h+=`<div class="det-sec"><h4>Output list (${n.outputs.length})</h4><div class="codeblk">${esc(n.outputs.join('\n'))}</div></div>`;
 
   if(skew){const under=n.actualRows>et;
@@ -727,8 +883,8 @@ function renderGrid(){
     {k:'obj',t:'Object',l:true,f:n=>esc(objShort(n.obj)||n.log||''),raw:n=>objShort(n.obj)||''},
     {k:'cost',t:'Cost %',f:n=>{const p=(n.ownCost||0)/total;return `<span class="costcell"><span class="bar" style="width:${(p*100).toFixed(1)}%;background:${costColor(Math.min(1,p))}"></span>${(p*100).toFixed(1)}</span>`;},raw:n=>(n.ownCost||0)/total},
     {k:'subtree',t:'Subtree',f:n=>(n.subtree||0).toFixed(4),raw:n=>n.subtree||0},
-    {k:'estRows',t:'Est. rows',f:n=>fmt(n.estRows),raw:n=>n.estRows||0},
-    {k:'actualRows',t:'Act. rows',f:n=>n.actualRows==null?'—':fmt(n.actualRows),raw:n=>n.actualRows||-1},
+    {k:'estRows',t:'Est. total',f:n=>fmt(estTotal(n)),raw:n=>estTotal(n)||0},
+    {k:'actualRows',t:'Act. rows',f:n=>n.actualRows==null?'—':fmt(n.actualRows),raw:n=>n.actualRows==null?-1:n.actualRows},
     {k:'estCPU',t:'CPU cost',f:n=>n.estCPU==null?'—':n.estCPU.toFixed(4),raw:n=>n.estCPU||0},
     {k:'estIO',t:'I/O cost',f:n=>n.estIO==null?'—':n.estIO.toFixed(4),raw:n=>n.estIO||0},
     {k:'actualExec',t:'Exec',f:n=>n.actualExec==null?'—':fmt(n.actualExec),raw:n=>n.actualExec||0},
@@ -742,7 +898,7 @@ function renderGrid(){
   let h='<table class="grid"><thead><tr>';
   for(const c of cols)h+=`<th class="${c.l?'l':''}" data-k="${c.k}">${c.t}${SORT.key===c.k?(SORT.dir<0?' ▾':' ▴'):''}</th>`;
   h+='</tr></thead><tbody>';
-  for(const n of nodes){h+=`<tr data-id="${n.nodeId}" class="${n.nodeId===SELID?'sel':''}">`;
+  for(const n of nodes){h+=`<tr data-id="${esc(n.nodeId)}" class="${n.nodeId===SELID?'sel':''}">`;
     for(const c of cols)h+=`<td class="${c.l?'l':''}">${c.f(n)}</td>`;h+='</tr>';}
   h+='</tbody></table>';
   $('gridwrap').innerHTML=h;
@@ -768,8 +924,8 @@ function renderDiff(){
     ${over10?`<b style="color:var(--hot)">${over10} operator${over10>1?'s':''} off by ≥10×</b> — worst is <b style="color:var(--hot)">${worst.r.toFixed(0)}×</b> at node ${worst.n.nodeId} (${esc(worst.n.phys)}).`:`<b style="color:var(--good)">Estimates look healthy</b> — nothing off by ≥10×.`}</div>`;
   h+='<table class="grid"><thead><tr><th class="l">Node</th><th class="l">Operator</th><th class="l">Object</th><th>Est total</th><th>Actual total</th><th>Exec</th><th>Ratio</th><th class="l">Direction</th></tr></thead><tbody>';
   for(const x of rows){const n=x.n,col=x.r>=10?'var(--bad)':x.r>=2?'var(--warn)':'var(--good)',under=x.at>x.et;
-    h+=`<tr data-id="${n.nodeId}" class="${n.nodeId===SELID?'sel':''}">
-      <td class="l">${n.nodeId}</td>
+    h+=`<tr data-id="${esc(n.nodeId)}" class="${n.nodeId===SELID?'sel':''}">
+      <td class="l">${esc(n.nodeId)}</td>
       <td class="l"><span class="opname">${iconSVG(n.phys,18)}<span>${esc(n.phys)}</span></span></td>
       <td class="l">${esc(objShort(n.obj)||n.log||'')}</td>
       <td>${fmt(x.et)}</td><td>${fmt(x.at)}</td><td>${n.actualExec==null?'—':fmt(n.actualExec)}</td>
@@ -809,7 +965,7 @@ function renderStmtBar(){
   bar.querySelectorAll('.stmt-chip').forEach(c=>c.addEventListener('click',()=>{selectStmt(PLAN.statements[+c.getAttribute('data-i')]);}));
 }
 
-/* ---------- analysis engine (ported from executionPlanReport_v7.ps1) ---------- */
+/* ---------- analysis engine (aligned with executionPlanReport_v10.ps1) ---------- */
 const CE_RATIO=10, CE_MINROWS=10, LOOKUP_THRESHOLD=10000;
 const REF_LINKS=[
   ['Cardinality estimation (Microsoft)','https://learn.microsoft.com/en-us/sql/relational-databases/performance/cardinality-estimation-sql-server'],
@@ -835,15 +991,38 @@ function nonSargableFlags(s){
   if(/\bLIKE\s+N?'%[^']*'/i.test(s))f.push('leading-wildcard');
   return f.length?f.join(','):null;
 }
-// raw ratio per the analyzer: max(est/act, act/est) using est-per-exec vs actual-total
-function ceRatioRaw(n){const e=n.estRows,a=n.actualRows;
+function paramValue(params,name){
+  if(!params||!name)return'';
+  const bare=String(name).replace(/^@/,'');
+  const p=params.find(x=>{const n=String(x.name||'').replace(/^@/,'');return n===bare;});
+  if(!p)return'';
+  return (p.runtime||p.compiled||'').trim();
+}
+function likeIssue(expr,params){
+  if(!expr)return null;
+  if(/\bLIKE\s+N?'%[^']*'/i.test(expr))return 'leading wildcard LIKE';
+  const m=expr.match(/\blike\s+(?:N)?'?\[?(@[A-Za-z0-9_]+)\]?'?/i);
+  if(!m)return null;
+  const val=paramValue(params,m[1]);
+  if(val && /N?'%/.test(val))return 'leading wildcard LIKE via '+m[1];
+  if(!val)return 'parameter LIKE ('+m[1]+') — check for a leading wildcard at runtime';
+  return null;
+}
+// Compare estimated total (EstimateRows × EstimateExecutions) with actual total rows.
+function ceRatioRaw(n){const e=estTotal(n),a=n.actualRows;
   if(e==null||a==null||e<0||a<0)return null;
   if(e===0&&a===0)return 1;
   if((e===0&&a>0)||(a===0&&e>0))return Infinity;
   return Math.max(e/a,a/e);}
 function severityOf(n){
-  const e=n.estRows,a=n.actualRows,ratio=ceRatioRaw(n);
-  if(ratio==null||!isFinite(ratio)||e==null||a==null||!(e>0)||!(a>0))return null;
+  const e=estTotal(n),a=n.actualRows,ratio=ceRatioRaw(n);
+  if(ratio==null||e==null||a==null)return null;
+  if(!isFinite(ratio)){
+    const mag=Math.max(e,a);
+    if(mag<CE_MINROWS)return null;
+    return Math.log10(mag+1)*4;
+  }
+  if(!(e>0)||!(a>0))return null;
   const scale=Math.log10(Math.max(e,a)+1);
   const base=Math.log10(ratio)*(scale+1);
   const touched=(n.rowsRead!=null&&n.rowsRead>0)?n.rowsRead:(a>0?a:e);
@@ -851,6 +1030,15 @@ function severityOf(n){
   let waste=1.0;
   if(n.rowsRead!=null&&a>0){const wr=n.rowsRead/a;if(wr>1)waste=1+Math.log10(wr);}
   return base*(cpuVol+1)*waste;
+}
+function mergeJoinHasDirectSort(n){
+  for(const c of n.children||[]){
+    if(/Sort/i.test(c.phys))return true;
+    if(/Parallelism/i.test(c.phys)){
+      for(const g of c.children||[]){if(/Sort/i.test(g.phys))return true;}
+    }
+  }
+  return false;
 }
 function isAccess(n){return /Index Scan|Index Seek|Table Scan|Key Lookup|RID Lookup/i.test(n.phys);}
 function isJoinOp(n){return /Nested Loops|Hash Match|Merge Join|Adaptive Join/i.test(n.phys)||/Join/i.test(n.log);}
@@ -860,17 +1048,23 @@ function analyzePlan(stmt){
   const nodes=allNodes(stmt.root).filter(n=>!n.statement);
   const hasRuntime=nodes.some(n=>n.actualRows!=null||n.rowsRead!=null||n.actualExec!=null);
 
-  // Cardinality issues
-  const ce=nodes.filter(n=>n.actualRows!=null&&n.estRows!=null&&n.actualRows>0&&n.estRows>0
+  // Cardinality issues — totals vs totals, including ActualRows === 0
+  const ce=nodes.filter(n=>n.actualRows!=null&&n.estRows!=null
       &&(n.actualExec==null||n.actualExec>0))
     .map(n=>({n,ratio:ceRatioRaw(n),sev:severityOf(n)}))
-    .filter(x=>x.ratio!=null&&isFinite(x.ratio)&&x.ratio>=CE_RATIO&&Math.max(x.n.actualRows,x.n.estRows)>=CE_MINROWS)
+    .filter(x=>{
+      if(x.ratio==null)return false;
+      const et=estTotal(x.n)||0, mag=Math.max(x.n.actualRows,et);
+      if(x.n.actualRows===0||et===0)return mag>=CE_MINROWS;
+      return isFinite(x.ratio)&&x.ratio>=CE_RATIO&&mag>=CE_MINROWS;
+    })
     .map(x=>{
       const n=x.n,likely=[];
       const blob=predBlob(n);
       if(/CONVERT_IMPLICIT/i.test(blob))likely.push('implicit conversion (CONVERT_IMPLICIT)');
       const nf=nonSargableFlags(blob);
       if(nf)for(const h of nf.split(',')){likely.push({'leading-wildcard':'leading-wildcard LIKE','date-fn':'date function on column','string-fn':'string function on column','case-fn':'UPPER/LOWER on column'}[h]||('non-sargable ('+h+')'));}
+      const li=likeIssue(blob,stmt.params);if(li)likely.push(li);
       if(/Scan/i.test(n.phys))likely.push('scan (predicate may not be seekable)');
       if(isJoinOp(n))likely.push('join choice sensitive to CE');
       if(n.rowsRead!=null&&n.rowsRead>n.actualRows*10)likely.push('high read-to-return ratio');
@@ -887,9 +1081,10 @@ function analyzePlan(stmt){
   const spills=nodes.filter(n=>n.spill&&/Sort|Hash Match/i.test(n.phys)).map(n=>{
     let detail;
     if(n.spill.pages>0){const mb=(n.spill.pages*8/1024).toFixed(2);
-      detail=`Spilled ${fmt(n.spill.pages)} pages (~${mb} MB) at level ${n.spill.level}. `+
-        (n.spill.pages>5000?'SEVERE — consider OPTION (MIN_GRANT_PERCENT = 5)+ to force a larger grant.':'Mild spill — check for stale stats causing an under-estimate.');
-    }else detail='Warnings: '+n.spill.names.join(', ');
+      const wr=(n.spill.writes||n.spill.reads)?` (${(n.spill.writes||0).toLocaleString()} pages written / ${(n.spill.reads||0).toLocaleString()} read)`:'';
+      detail=`Spilled ${n.spill.pages.toLocaleString()} pages (~${mb} MB)${wr} at level ${n.spill.level||'?'}. `+
+        (n.spill.pages>5000?'SEVERE — treat this as a memory-grant / cardinality problem: refresh stats, fix the estimate, check indexing and the granted memory, then re-test.':'Mild spill — check for stale stats causing an under-estimate, then review the memory grant.');
+    }else detail='Warnings: '+n.spill.names.join(', ')+(n.spill.level?' (level '+n.spill.level+')':'');
     return {n,detail};
   });
 
@@ -911,7 +1106,7 @@ function analyzePlan(stmt){
       if(!expr)continue;
       const add=(issue)=>{const k=n.nodeId+'|'+issue;if(!sargSeen.has(k)){sargSeen.add(k);sarg.push({n,issue,expr:expr.length>180?expr.slice(0,180)+'…':expr});}};
       if(/CONVERT_IMPLICIT/i.test(expr))add('implicit conversion');
-      if(/\bLIKE\s+N?'%[^']*'/i.test(expr))add('leading wildcard LIKE');
+      const li=likeIssue(expr,stmt.params);if(li)add(li);
       if(/\b(UPPER|LOWER|SUBSTRING|LEFT|RIGHT|DATEADD|DATEDIFF|DATEPART|DATENAME|YEAR|MONTH|DAY|TRY_CONVERT|TRY_CAST|CONVERT|CAST)\s*\(/i.test(expr))add('function on column');
     }
   }
@@ -927,14 +1122,20 @@ function analyzePlan(stmt){
   }
 
   // Join checks
-  const sortsPresent=nodes.some(n=>/Sort/i.test(n.phys));
   const joins=[];
   for(const n of nodes.filter(isJoinOp)){const rows=n.actualRows??n.estRows;
     if(/Nested Loops/i.test(n.phys)&&rows!=null&&rows>=100000)joins.push({n,signal:'large join output',detail:`Nested Loops output ~${fmt(rows)} rows. If the outer input is large, consider Hash/Merge or indexing to support seeks.`});
-    if(/Merge Join/i.test(n.phys)&&sortsPresent)joins.push({n,signal:'merge join + sort(s)',detail:'Merge Join wants ordered inputs and sorts are present — index the join keys to provide order and avoid sorts.'});
-    if(/Hash Match/i.test(n.phys)&&rows!=null&&rows>=200000)joins.push({n,signal:'large hash join',detail:`Hash join output ~${fmt(rows)} rows — check memory grant, spills, and predicate selectivity.`});
-    if(/Adaptive Join/i.test(n.phys))joins.push({n,signal:'adaptive join',detail:'Adaptive Join chosen — ensure stats are good; CE mismatches can flip the join type across executions.'});
+    if(/Merge Join/i.test(n.phys)&&mergeJoinHasDirectSort(n))joins.push({n,signal:'merge join + sort(s)',detail:'Merge Join has a Sort on a direct input. Consider indexes on join keys to provide order and avoid the sort.'});
+    if(/Hash Match/i.test(n.phys)&&/Join/i.test(n.log)&&rows!=null&&rows>=200000)joins.push({n,signal:'large hash join',detail:`Hash join output ~${fmt(rows)} rows — check memory grant, spills, and predicate selectivity.`});
+    if(/Adaptive Join/i.test(n.phys))joins.push({n,signal:'adaptive join',detail:`Adaptive Join chosen (ActualJoinType=${n.actualJoinType||'unknown'}). Ensure stats are good; CE mismatches can flip the join type across executions.`});
     if(n.manyToMany)joins.push({n,signal:'many-to-many merge join',detail:'Many-to-many Merge Join — builds worktables and can amplify rows/memory. Review join keys, order, and selectivity.'});
+  }
+
+  // Parameter sniffing (compiled vs runtime)
+  const sniff=[];
+  for(const p of (stmt.params||[])){
+    if(p.compiled&&p.runtime&&p.compiled.trim()!==p.runtime.trim())
+      sniff.push({name:p.name,type:p.type,compiled:p.compiled,runtime:p.runtime});
   }
 
   // Missing indexes (merge by table + keys, union includes)
@@ -961,6 +1162,8 @@ function analyzePlan(stmt){
   if(sarg.length)rewrites.push('Non-SARGable predicate signals found — fix datatype mismatches, avoid functions on filtered columns, avoid leading-wildcard LIKE.');
   if(nodes.some(n=>n.bitmap))rewrites.push('Bitmap/index-intersection signals — a composite index may outperform intersecting single-column indexes.');
   if(stmt.psp)rewrites.push('Parameter Sensitive Plan optimization present — review plan variants if performance varies by parameter.');
+  if(sniff.length)rewrites.push('Compiled vs runtime parameter values differ — classic sniffing risk; compare the sniffed plan with OPTIMIZE FOR / RECOMPILE tests.');
+  if(stmt.unmatched)rewrites.push('UnmatchedIndexes warning present — parameterization or indexed-view matching did not line up with available indexes.');
 
   const sug=[];
   if(missing.length>1)sug.push(`Multiple missing-index suggestions (${missing.length}) — validate, de-dupe and merge before creating anything.`);
@@ -980,7 +1183,10 @@ function analyzePlan(stmt){
   if(red.length)sug.push('Operator red flags detected — review spools/sorts/hashes and rebind patterns.');
   if(stmt.pacs.length||/CONVERT_IMPLICIT/i.test(nodes.map(predBlob).join(' ')))sug.push('Predicate implicit conversion(s) (CONVERT_IMPLICIT) — can prevent seeks and skew cardinality; align datatypes where possible.');
 
-  return {hasRuntime,ce,lookups,spills,skew,sarg,red,joins,missing,rewrites,sug,pacs:stmt.pacs,psp:stmt.psp,memGrant:stmt.memGrant,timeStats:stmt.timeStats,waits:stmt.waits,statsUsage:stmt.statsUsage};
+  if(sniff.length)sug.push('Parameter sniffing indicators found — compiled and runtime parameter values differ; review plan stability for typical vs atypical values.');
+  if(stmt.unmatched)sug.push('UnmatchedIndexes detected — review filtered indexes / indexed views against the parameterized predicate.');
+
+  return {hasRuntime,ce,lookups,spills,skew,sarg,red,joins,missing,rewrites,sug,sniff,pacs:stmt.pacs,psp:stmt.psp,memGrant:stmt.memGrant,timeStats:stmt.timeStats,waits:stmt.waits,statsUsage:stmt.statsUsage,params:stmt.params,dop:stmt.dop,unmatched:stmt.unmatched};
 }
 
 /* ---------- analysis rendering ---------- */
@@ -1012,7 +1218,7 @@ function renderAugment(aug){
     h+=aSection('Stale statistics candidates (live DB)',stale.length,'<table class="atable"><thead><tr><th class="l">Table</th><th class="l">Statistic</th><th class="l">Updated</th><th>Days</th><th>Rows</th><th>Mods</th><th>ModRatio</th></tr></thead><tbody>'+r+'</tbody></table><div class="anote">High modification ratio + age suggests an UPDATE STATISTICS candidate — and a likely root cause for the cardinality mismatches above.</div>','warn');}
   // Multi-column stat opportunities
   const mco=pick(db,'multiColumnStatsOpportunities')||[];
-  if(mco.length){let r='';for(const o of mco){const nid=pick(o,'exampleNodeId');r+=`<tr><td class="l">${esc(pick(o,'fullTable')||'')}</td><td class="l">${esc(pick(o,'columns')||'')}</td><td class="l">${nid!=null?`<a class="nlink" data-id="${nid}">#${nid}</a>`:'—'}</td><td class="l"><code>${esc(pick(o,'examplePredicate')||'')}</code></td></tr>`;}
+    if(mco.length){let r='';for(const o of mco){const nid=pick(o,'exampleNodeId');r+=`<tr><td class="l">${esc(pick(o,'fullTable')||'')}</td><td class="l">${esc(pick(o,'columns')||'')}</td><td class="l">${nid!=null?`<a class="nlink" data-id="${esc(nid)}">#${esc(nid)}</a>`:'—'}</td><td class="l"><code>${esc(pick(o,'examplePredicate')||'')}</code></td></tr>`;}
     h+=aSection('Multi-column statistics opportunities (live DB)',mco.length,'<table class="atable"><thead><tr><th class="l">Table</th><th class="l">Columns</th><th class="l">Example node</th><th class="l">Predicate</th></tr></thead><tbody>'+r+'</tbody></table>','accent');}
   // Missing-index coverage
   const cov=pick(db,'missingIndexCoverage')||[];
@@ -1022,10 +1228,10 @@ function renderAugment(aug){
   const qs=pick(db,'queryStore');
   if(qs){
     const reg=pick(qs,'regressions')||[];
-    if(reg.length){let r='';for(const g of reg)r+=`<tr><td>${fmt(pick(g,'queryId'))}</td><td class="l">${esc(pick(g,'objectName')||'(adhoc)')}</td><td class="l">${esc(pick(g,'regressedMetric')||'')}</td><td>${fmt(pick(g,'beforeMs'))} ms</td><td style="color:var(--bad)">${fmt(pick(g,'afterMs'))} ms</td><td>${fmt(pick(g,'goodPlanId'))}</td><td>${fmt(pick(g,'badPlanId'))}</td></tr>`;
+    if(reg.length){let r='';for(const g of reg)r+=`<tr><td>${fmtId(pick(g,'queryId'))}</td><td class="l">${esc(pick(g,'objectName')||'(adhoc)')}</td><td class="l">${esc(pick(g,'regressedMetric')||'')}</td><td>${fmt(pick(g,'beforeMs'))} ms</td><td style="color:var(--bad)">${fmt(pick(g,'afterMs'))} ms</td><td>${fmtId(pick(g,'goodPlanId'))}</td><td>${fmtId(pick(g,'badPlanId'))}</td></tr>`;
       h+=aSection('Query Store regressions (live DB)',reg.length,'<table class="atable"><thead><tr><th>Query</th><th class="l">Object</th><th class="l">Metric</th><th>Before</th><th>After</th><th>Good plan</th><th>Bad plan</th></tr></thead><tbody>'+r+'</tbody></table>','bad');}
     const fps=pick(qs,'forcePlanScripts')||[];
-    if(fps.length){let b='';for(const s of fps)b+=`<div class="aitem"><div class="amuted">query ${fmt(pick(s,'queryId'))} → plan ${fmt(pick(s,'planId'))}</div><div class="codeblk" style="margin-top:5px">${esc(pick(s,'script')||'')}</div></div>`;
+    if(fps.length){let b='';for(const s of fps)b+=`<div class="aitem"><div class="amuted">query ${fmtId(pick(s,'queryId'))} → plan ${fmtId(pick(s,'planId'))}</div><div class="codeblk" style="margin-top:5px">${esc(pick(s,'script')||'')}</div></div>`;
       h+=aSection('Plan-forcing scripts (review before running)',fps.length,b+'<div class="anote">Generated for you to run manually — the tool never executes writes against a server.</div>','warn');}
   }
   return h;
@@ -1036,6 +1242,10 @@ function buildAugmentedSample(){
     generatedAt:"2026-06-08T09:42:11Z",
     server:"PROD-SQL-01", database:"AdventureWorks", dop:8, inspectedDatabase:true,
     planXml: SAMPLE_PAR,
+    analysis:{
+      cardinalityIssues:2, missingIndexes:1, spills:0, redFlags:1,
+      ceModelVersion:160, hintSignals:0, suggestions:4
+    },
     dbInspection:{
       targetTables:["Sales.SalesOrderHeader","Sales.SalesOrderDetail"],
       indexes:[
@@ -1071,16 +1281,36 @@ function buildAugmentedSample(){
 }
 function renderAnalysis(){
   const a=analyzePlan(STMT);
-  const nodeLink=(n,label)=>`<a class="nlink" data-id="${n.nodeId}">${esc(label!=null?label:('#'+n.nodeId+' '+n.phys))}</a>`;
+  const nodeLink=(n,label)=>`<a class="nlink" data-id="${esc(n.nodeId)}">${esc(label!=null?label:('#'+n.nodeId+' '+n.phys))}</a>`;
   let h='<div class="awrap">';
 
   const aug=PLAN&&PLAN.augment;
   // header
-  const flagsTotal=a.ce.length+a.lookups.length+a.spills.length+a.skew.length+a.sarg.length+a.red.length+a.joins.length+a.pacs.length;
+  const flagsTotal=a.ce.length+a.lookups.length+a.spills.length+a.skew.length+a.sarg.length+a.red.length+a.joins.length+a.pacs.length+(a.sniff?a.sniff.length:0);
   let sub=a.hasRuntime?'<span style="color:var(--good)">actual plan — runtime evidence available</span>':'<span style="color:var(--warn)">estimated plan — runtime heuristics limited</span>';
   if(aug){const m=aug.meta;sub+=` · <span class="dbtag">augmented</span> ${m&&m.server?esc(m.server):''}${m&&m.database?' / '+esc(m.database):''}`;}
-  h+=`<div class="ahdr"><div><span class="atitle">Plan analysis</span> <span class="amuted">heuristics ported from executionPlanReport_v7.ps1</span></div>
+  h+=`<div class="ahdr"><div><span class="atitle">Plan analysis</span> <span class="amuted">heuristics aligned with executionPlanReport_v10.ps1</span></div>
     <div class="amuted">${sub} · ${flagsTotal} signal${flagsTotal===1?'':'s'}</div></div>`;
+
+  // sqlplan-insights/1 analyzer summary (counts from the PowerShell engine)
+  if(aug&&aug.analysis){
+    const an=aug.analysis;
+    const rows=[
+      ['Cardinality issues',pick(an,'cardinalityIssues')],
+      ['Missing indexes',pick(an,'missingIndexes')],
+      ['Spills',pick(an,'spills')],
+      ['Operator red flags',pick(an,'redFlags')],
+      ['Hint signals',pick(an,'hintSignals')],
+      ['Suggestions',pick(an,'suggestions')],
+      ['CE model version',pick(an,'ceModelVersion')]
+    ].filter(r=>r[1]!=null);
+    if(rows.length){
+      let b='<table class="atable"><thead><tr><th class="l">Finding</th><th>Count</th></tr></thead><tbody>';
+      for(const [k,v] of rows)b+=`<tr><td class="l">${esc(k)}</td><td>${esc(String(v))}</td></tr>`;
+      b+='</tbody></table><div class="anote">Summary produced by Get-SqlPlanInsights and stored on the JSON bundle. Client-side heuristics below still run against the plan XML.</div>';
+      h+=aSection('Analyzer summary (from plan.json)',rows.length,b,'accent');
+    }
+  }
 
   // live-database augmentation (rendered first — these are the sections the browser can't compute)
   if(aug)h+=renderAugment(aug);
@@ -1091,10 +1321,10 @@ function renderAnalysis(){
 
   // CE
   if(a.ce.length){
-    let rows='<table class="atable"><thead><tr><th class="l">Node</th><th class="l">Object</th><th>Est</th><th>Act</th><th>Ratio</th><th>Severity</th><th class="l">Dir</th><th class="l">Likely contributors</th></tr></thead><tbody>';
-    for(const x of a.ce){const n=x.n,dir=n.actualRows>n.estRows?'▲ under':'▼ over';
-      rows+=`<tr><td class="l">${nodeLink(n)}</td><td class="l">${esc(objShort(n.obj)||n.log||'')}</td><td>${fmt(n.estRows)}</td><td>${fmt(n.actualRows)}</td><td><b style="color:var(--hot)">${x.ratio.toFixed(1)}×</b></td><td>${sevBadge(x.sev)}</td><td class="l">${dir}</td><td class="l amuted">${esc(x.likely.join('; '))}</td></tr>`;}
-    rows+='</tbody></table><div class="anote">Severity = log-scaled mismatch × CPU-volume × wasted-work (RowsRead÷ActRows). Runtime-evidence only — optimizer cost is deliberately excluded (Joe Chang).</div>';
+    let rows='<table class="atable"><thead><tr><th class="l">Node</th><th class="l">Object</th><th>Est total</th><th>Act</th><th>Ratio</th><th>Severity</th><th class="l">Dir</th><th class="l">Likely contributors</th></tr></thead><tbody>';
+    for(const x of a.ce){const n=x.n,et=estTotal(n),dir=n.actualRows>et?'▲ under':'▼ over';
+      rows+=`<tr><td class="l">${nodeLink(n)}</td><td class="l">${esc(objShort(n.obj)||n.log||'')}</td><td>${fmt(et)}</td><td>${fmt(n.actualRows)}</td><td><b style="color:var(--hot)">${fmtRatio(x.ratio)}</b></td><td>${sevBadge(x.sev)}</td><td class="l">${dir}</td><td class="l amuted">${esc(x.likely.join('; '))}</td></tr>`;}
+    rows+='</tbody></table><div class="anote">Est total = EstimateRows × EstimateExecutions, compared with actual total rows. Severity = log-scaled mismatch × CPU-volume × wasted-work (RowsRead÷ActRows). Runtime-evidence only — optimizer cost is deliberately excluded (Joe Chang).</div>';
     h+=aSection('Cardinality estimate mismatches',a.ce.length,rows,'bad');
   }
   // Key lookups
@@ -1107,12 +1337,24 @@ function renderAnalysis(){
   }
   // Spills
   if(a.spills.length){let b='';for(const s of a.spills)b+=`<div class="aitem"><b>${nodeLink(s.n)}</b> — ${esc(s.detail)}</div>`;h+=aSection('TempDB spills',a.spills.length,b,'bad');}
-  if(a.memGrant&&(a.memGrant.granted||a.memGrant.maxUsed||a.memGrant.requested)){const g=a.memGrant;const kb=v=>v==null?'—':(v>=1024?(v/1024).toFixed(1)+' MB':v.toLocaleString()+' KB');const ratio=(g.granted&&g.maxUsed)?g.granted/g.maxUsed:null;let verdict='',tone='accent';if(ratio!=null){if(ratio>=2){verdict=`Over-grant — granted ${ratio.toFixed(1)}× the memory actually used (${kb(g.granted-g.maxUsed)} idle). Large grants can inhibit concurrency; a candidate for memory grant feedback or MIN_GRANT_PERCENT review.`;tone='warn';}else if(g.maxUsed>=g.granted){verdict='Grant fully consumed — usage reached or exceeded the granted amount; watch for spills under load.';tone='warn';}else{verdict='Grant broadly in line with usage.';}}let b=`<table class="atable"><thead><tr><th class="l">Requested</th><th class="l">Granted</th><th class="l">Max used</th><th class="l">Serial desired</th><th>Granted ÷ used</th></tr></thead><tbody><tr><td class="l">${kb(g.requested)}</td><td class="l">${kb(g.granted)}</td><td class="l">${kb(g.maxUsed)}</td><td class="l">${kb(g.serialDes)}</td><td>${ratio!=null?ratio.toFixed(1)+'×':'—'}</td></tr></tbody></table>`;if(verdict)b+=`<div class="aitem">${esc(verdict)}</div>`;if(g.feedback){const adj=/^Yes/i.test(g.feedback);b+=`<div class="aitem"><b>Memory grant feedback</b> — ${esc(g.feedback)}${g.lastRequested?' · last requested '+kb(g.lastRequested):''}${adj?' <span class="amuted">(grant being corrected across executions)</span>':''}</div>`;}h+=aSection('Memory grant',1,b,tone);}
+  if(a.memGrant&&(a.memGrant.granted||a.memGrant.maxUsed||a.memGrant.requested)){const g=a.memGrant;const kb=v=>v==null?'—':(v>=1024?(v/1024).toFixed(1)+' MB':v.toLocaleString()+' KB');const ratio=(g.granted&&g.maxUsed)?g.granted/g.maxUsed:null;let verdict='',tone='accent';if(ratio!=null){if(ratio>=2){verdict=`Over-grant — granted ${ratio.toFixed(1)}× the memory actually used (${kb(g.granted-g.maxUsed)} idle). Large grants can inhibit concurrency; review cardinality estimates, statistics, and whether memory grant feedback is correcting the request.`;tone='warn';}else if(g.maxUsed>=g.granted){verdict='Grant fully consumed — usage reached or exceeded the granted amount; watch for spills under load.';tone='warn';}else{verdict='Grant broadly in line with usage.';}}let b=`<table class="atable"><thead><tr><th class="l">Requested</th><th class="l">Granted</th><th class="l">Max used</th><th class="l">Serial desired</th><th>Granted ÷ used</th></tr></thead><tbody><tr><td class="l">${kb(g.requested)}</td><td class="l">${kb(g.granted)}</td><td class="l">${kb(g.maxUsed)}</td><td class="l">${kb(g.serialDes)}</td><td>${ratio!=null?ratio.toFixed(1)+'×':'—'}</td></tr></tbody></table>`;if(verdict)b+=`<div class="aitem">${esc(verdict)}</div>`;if(g.feedback){const adj=/^Yes/i.test(g.feedback);b+=`<div class="aitem"><b>Memory grant feedback</b> — ${esc(g.feedback)}${g.lastRequested?' · last requested '+kb(g.lastRequested):''}${adj?' <span class="amuted">(grant being corrected across executions)</span>':''}</div>`;}h+=aSection('Memory grant',1,b,tone);}
   if(a.timeStats&&(a.timeStats.cpu!=null||a.timeStats.elapsed!=null)){const ts=a.timeStats,cpu=ts.cpu,el=ts.elapsed;let note='',tone='accent';if(cpu!=null&&el!=null){const r=el/Math.max(cpu,1);if(r>=2){note=`Elapsed is ${r.toFixed(1)}× CPU — most of the wall-clock time was spent waiting rather than computing (see Top waits).`;tone='warn';}else if(r>=1.3){note=`Elapsed exceeds CPU by ${r.toFixed(1)}× — a meaningful share of the time was spent waiting (see Top waits).`;tone='warn';}else if(cpu>el*1.5){note='CPU exceeds elapsed — work was spread across parallel threads.';}else{note='CPU and elapsed are close — largely CPU-bound.';}}let b=`<table class="atable"><thead><tr><th class="l">CPU time</th><th class="l">Elapsed time</th>${ts.udfCpu?'<th class="l">UDF CPU</th><th class="l">UDF elapsed</th>':''}</tr></thead><tbody><tr><td class="l">${cpu!=null?cpu.toLocaleString()+' ms':'—'}</td><td class="l">${el!=null?el.toLocaleString()+' ms':'—'}</td>${ts.udfCpu?`<td class="l">${ts.udfCpu.toLocaleString()} ms</td><td class="l">${(ts.udfElapsed||0).toLocaleString()} ms</td>`:''}</tr></tbody></table>`;if(note)b+=`<div class="aitem">${esc(note)}</div>`;h+=aSection('Query time',1,b,tone);}
   if(a.waits&&a.waits.length){const ws=a.waits.slice().sort((x,y)=>(y.ms||0)-(x.ms||0));const tot=ws.reduce((s,w)=>s+(w.ms||0),0);let rows='<table class="atable"><thead><tr><th class="l">Wait type</th><th>Time (ms)</th><th>Count</th><th>Share</th></tr></thead><tbody>';for(const w of ws){const share=tot>0?(w.ms||0)/tot*100:0;rows+=`<tr><td class="l">${esc(w.type||'')}</td><td>${(w.ms||0).toLocaleString()}</td><td>${(w.count||0).toLocaleString()}</td><td>${share.toFixed(0)}%</td></tr>`;}rows+='</tbody></table><div class="anote">Top waits recorded for this execution (actual plans only) — these explain the gap between elapsed and CPU time above.</div>';h+=aSection('Top waits',ws.length,rows,'accent');}
   if(a.statsUsage&&a.statsUsage.length){const su=a.statsUsage;const isFlag=s=>(s.sample!=null&&s.sample<25)||(s.mods!=null&&s.mods>=1000);const notable=su.filter(isFlag);const tone=notable.length?'warn':'accent';let rows='<table class="atable"><thead><tr><th class="l">Table</th><th class="l">Statistic</th><th>Modifications</th><th>Sample %</th><th class="l">Last updated</th></tr></thead><tbody>';for(const s of su){rows+=`<tr${isFlag(s)?' class="rowwarn"':''}><td class="l">${esc(s.table||'')}</td><td class="l">${esc(s.stat||'')}</td><td>${s.mods!=null?s.mods.toLocaleString():'—'}</td><td>${s.sample!=null?s.sample.toFixed(1):'—'}</td><td class="l">${esc((s.updated||'').replace('T',' ').replace(/\.\d+$/,'')||'—')}</td></tr>`;}rows+='</tbody></table>';if(notable.length){const lowS=su.filter(s=>s.sample!=null&&s.sample<25).length,churn=su.filter(s=>s.mods!=null&&s.mods>=1000).length,bits=[];if(lowS)bits.push(lowS+' sampled below 25%');if(churn)bits.push(churn+' with significant modifications since last update');rows+=`<div class="aitem">${esc(bits.join('; '))} — estimate quality may be affected; consider UPDATE STATISTICS or a higher sample.</div>`;}rows+='<div class="anote">Statistics the optimiser used to compile this statement (from OptimizerStatsUsage).</div>';h+=aSection('Statistics used',su.length,rows,tone);}
   // Skew
   if(a.skew.length){let b='';for(const s of a.skew)b+=`<div class="aitem"><b>${nodeLink(s.n)}</b> — max thread ${fmt(s.max)} rows, avg ${fmt(s.avg)}, skew ${s.ratio.toFixed(1)}× across ${s.threads} threads.</div>`;h+=aSection('Parallelism skew',a.skew.length,b,'warn');}
+  // Parameter sniffing
+  if(a.sniff&&a.sniff.length){let rows='<table class="atable"><thead><tr><th class="l">Parameter</th><th class="l">Type</th><th class="l">Compiled</th><th class="l">Runtime</th></tr></thead><tbody>';
+    for(const p of a.sniff)rows+=`<tr><td class="l">${esc(p.name)}</td><td class="l">${esc(p.type||'')}</td><td class="l"><code>${esc(p.compiled)}</code></td><td class="l"><code>${esc(p.runtime)}</code></td></tr>`;
+    rows+='</tbody></table><div class="anote">Compiled vs runtime parameter values differ — the plan may have been sniffed for an atypical value.</div>';
+    h+=aSection('Parameter sniffing',a.sniff.length,rows,'warn');}
+  if(a.params&&a.params.length&&!(a.sniff&&a.sniff.length)){
+    let rows='<table class="atable"><thead><tr><th class="l">Parameter</th><th class="l">Type</th><th class="l">Compiled</th><th class="l">Runtime</th></tr></thead><tbody>';
+    for(const p of a.params)rows+=`<tr><td class="l">${esc(p.name)}</td><td class="l">${esc(p.type||'')}</td><td class="l"><code>${esc(p.compiled||'—')}</code></td><td class="l"><code>${esc(p.runtime||'—')}</code></td></tr>`;
+    rows+='</tbody></table>';
+    h+=aSection('Parameters',a.params.length,rows,'accent');
+  }
+  if(a.unmatched)h+=aSection('Unmatched indexes',1,'<div class="aitem">QueryPlan reports UnmatchedIndexes. Parameterization or indexed-view matching did not line up with available indexes.</div>','warn');
   // Implicit conversions
   if(a.pacs.length){let b='';for(const p of a.pacs)b+=`<div class="aitem"><b>${esc(p.issue)}</b><div class="codeblk" style="margin-top:5px">${esc(p.expr)}</div></div>`;h+=aSection('Plan-affecting implicit conversions',a.pacs.length,b,'warn');}
   // SARGability
@@ -1151,10 +1393,30 @@ function showTab(t){
   document.querySelector('.zoombar').style.display=t==='diagram'?'flex':'none';
   if(t==='grid')renderGrid();if(t==='diff')renderDiff();if(t==='analysis')renderAnalysis();if(t==='text')renderText();if(t==='xml')renderXML();
 }
-function applyZoom(){const svg=$('svg');const vb=svg.getAttribute('viewBox').split(' ');
-  svg.style.width=(vb[2]*SCALE)+'px';svg.style.height=(vb[3]*SCALE)+'px';}
-function fit(){const sc=$('scroll');const vb=$('svg').getAttribute('viewBox').split(' ');
-  SCALE=Math.min((sc.clientWidth-20)/vb[2],(sc.clientHeight-20)/vb[3],1.4);if(!isFinite(SCALE)||SCALE<=0)SCALE=1;applyZoom();}
+function applyZoom(){const svg=$('svg');const vb=svg.getAttribute('viewBox');if(!vb)return;const p=vb.split(' ');
+  svg.style.width=(p[2]*SCALE)+'px';svg.style.height=(p[3]*SCALE)+'px';}
+function fit(){const sc=$('scroll');const vb=$('svg').getAttribute('viewBox');if(!vb)return;const p=vb.split(' ');
+  SCALE=Math.min((sc.clientWidth-20)/p[2],(sc.clientHeight-20)/p[3],1.4);if(!isFinite(SCALE)||SCALE<=0)SCALE=1;applyZoom();}
+function zoomAt(factor,cx,cy){
+  const sc=$('scroll');
+  const prev=SCALE;
+  SCALE=Math.min(3,Math.max(.2,SCALE*factor));
+  if(SCALE===prev)return;
+  const rect=sc.getBoundingClientRect();
+  const x=(cx==null?rect.width/2:cx-rect.left)+sc.scrollLeft;
+  const y=(cy==null?rect.height/2:cy-rect.top)+sc.scrollTop;
+  applyZoom();
+  const r=SCALE/prev;
+  sc.scrollLeft=x*r-(cx==null?rect.width/2:cx-rect.left);
+  sc.scrollTop=y*r-(cy==null?rect.height/2:cy-rect.top);
+}
+function readPlanFile(f){
+  if(!f)return;
+  const rd=new FileReader();
+  rd.onload=()=>{try{loadFile(String(rd.result));}catch(err){$('overlay').classList.remove('hidden');$('err').textContent=err.message;}};
+  rd.onerror=()=>{$('overlay').classList.remove('hidden');$('err').textContent='Could not read that file.';};
+  rd.readAsText(f);
+}
 
 /* ---------- load ---------- */
 function selectStmt(s){STMT=s;SELID=null;setSummary();renderStmtBar();renderDiagram();fit();renderDetails(null);showTab('diagram');}
@@ -1183,7 +1445,7 @@ function loadPlan(xml,augment){
   PLAN=p;$('overlay').classList.add('hidden');
   // pick costliest statement first
   STMT=p.statements.slice().sort((a,b)=>(b.subtree||0)-(a.subtree||0))[0];
-  setSummary();renderStmtBar();renderDiagram();fit();renderDetails(null);
+  setSummary();renderStmtBar();renderDiagram();fit();renderDetails(null);showTab('diagram');
 }
 
 /* ---------- events ---------- */
@@ -1200,23 +1462,73 @@ $('btnOpenFile').onclick=()=>$('fileInput').click();
 document.querySelectorAll('#cmode .cmbtn').forEach(b=>{
   b.onclick=()=>{ if(b.disabled||!STMT)return; COLORMODE=b.dataset.cm; renderDiagram(); };
 });
-$('fileInput').onchange=e=>{const f=e.target.files&&e.target.files[0];if(!f)return;
-  const rd=new FileReader();
-  rd.onload=()=>{try{loadFile(String(rd.result));}catch(err){$('overlay').classList.remove('hidden');$('err').textContent=err.message;}};
-  rd.onerror=()=>{$('overlay').classList.remove('hidden');$('err').textContent='Could not read that file.';};
-  rd.readAsText(f);
-  e.target.value='';};
+$('fileInput').onchange=e=>{const f=e.target.files&&e.target.files[0];readPlanFile(f);e.target.value='';};
+// drag-and-drop .sqlplan / .xml / .json onto the page
+let dragDepth=0;
+function setDropActive(on){document.body.classList.toggle('drop-active',!!on);}
+window.addEventListener('dragenter',e=>{e.preventDefault();dragDepth++;setDropActive(true);});
+window.addEventListener('dragover',e=>{e.preventDefault();if(e.dataTransfer)e.dataTransfer.dropEffect='copy';setDropActive(true);});
+window.addEventListener('dragleave',e=>{e.preventDefault();dragDepth=Math.max(0,dragDepth-1);if(!dragDepth)setDropActive(false);});
+window.addEventListener('drop',e=>{
+  e.preventDefault();dragDepth=0;setDropActive(false);
+  const f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0];
+  if(!f)return;
+  const name=(f.name||'').toLowerCase();
+  if(name&&!/\.(sqlplan|xml|json)$/.test(name)){
+    $('overlay').classList.remove('hidden');$('err').textContent='Drop a .sqlplan, .xml, or .json plan bundle.';return;
+  }
+  readPlanFile(f);
+});
 // collapse / expand operator pane
 function setPane(collapsed){$('side').classList.toggle('collapsed',collapsed);document.body.classList.toggle('pane-collapsed',collapsed);
   if(PLAN&&$('scroll').style.display!=='none')applyZoom();}
 $('paneToggle').onclick=()=>setPane(true);
 $('paneTab').onclick=()=>setPane(false);
 document.querySelectorAll('.tab').forEach(t=>t.addEventListener('click',()=>showTab(t.dataset.tab)));
-$('zin').onclick=()=>{SCALE=Math.min(SCALE*1.2,3);applyZoom();};
-$('zout').onclick=()=>{SCALE=Math.max(SCALE/1.2,.2);applyZoom();};
+$('zin').onclick=()=>zoomAt(1.2);
+$('zout').onclick=()=>zoomAt(1/1.2);
 $('z100').onclick=()=>{SCALE=1;applyZoom();};
 $('zfit').onclick=fit;
 window.addEventListener('resize',()=>{if(PLAN&&$('scroll').style.display!=='none')applyZoom();});
+// wheel zoom + drag-to-pan on the plan canvas (click-to-select is preserved)
+$('scroll').addEventListener('wheel',e=>{
+  if(!PLAN||$('scroll').style.display==='none')return;
+  e.preventDefault();
+  zoomAt(e.deltaY<0?1.08:1/1.08,e.clientX,e.clientY);
+},{passive:false});
+(function enablePan(){
+  const sc=$('scroll');
+  let pan=null;
+  sc.classList.add('pan-ready');
+  sc.addEventListener('mousedown',e=>{
+    if(e.button!==0||!PLAN)return;
+    pan={x:e.clientX,y:e.clientY,sl:sc.scrollLeft,st:sc.scrollTop};
+    PAN_MOVED=false;
+  });
+  window.addEventListener('mousemove',e=>{
+    if(!pan)return;
+    const dx=e.clientX-pan.x,dy=e.clientY-pan.y;
+    if(!PAN_MOVED&&Math.abs(dx)+Math.abs(dy)<4)return;
+    PAN_MOVED=true;
+    sc.classList.add('panning');
+    sc.scrollLeft=pan.sl-dx;
+    sc.scrollTop=pan.st-dy;
+  });
+  window.addEventListener('mouseup',()=>{
+    if(!pan)return;
+    pan=null;sc.classList.remove('panning');
+    setTimeout(()=>{PAN_MOVED=false;},0);
+  });
+})();
+window.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&!$('overlay').classList.contains('hidden')&&PLAN){$('overlay').classList.add('hidden');return;}
+  if(!PLAN||$('scroll').style.display==='none')return;
+  if(e.target&&/^(INPUT|TEXTAREA)$/.test(e.target.tagName))return;
+  if(e.key==='+'||e.key==='='){e.preventDefault();zoomAt(1.2);}
+  else if(e.key==='-'||e.key==='_'){e.preventDefault();zoomAt(1/1.2);}
+  else if(e.key==='0'){e.preventDefault();fit();}
+  else if(e.key==='1'){e.preventDefault();SCALE=1;applyZoom();}
+});
 
 /* ---------- sample plan (actual, with skew + missing index) ---------- */
 const SAMPLE_SERIAL=`<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan" Version="1.539" Build="16.0.4135.4">
