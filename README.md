@@ -17,6 +17,8 @@ Two principles run through all of it:
 | --- | --- | --- |
 | [`plan-visualizer`](plan-visualizer) | `plan_visualizer_v4.html` | Single-file, offline execution-plan viewer. Drag in a `.sqlplan` or a JSON bundle from the analyzer and get an interactive diagram, cost/cardinality grid, and a tuning-insights panel. |
 | [`execution-plans`](execution-plans) | `executionPlanReport_v10.ps1` (`Get-SqlPlanInsights`) | Parses ShowPlan XML like an automated tuning consultant — CE mismatches, TempDB spills, SARGability violations, implicit conversions, parameter-sniffing risk — and can augment it with live Query Store / index telemetry. |
+| [`execution-plans`](execution-plans) | `Invoke-SqlPerformanceTriage.ps1` | Live triage: `sp_whoisactive` + Query Store + `Get-SqlPlanInsights` on captured plans. |
+| [`execution-plans`](execution-plans) | `BeastQuery.sql` | Deliberately pathological StackOverflow2013 procedure used to exercise the analyzer. |
 | [`checker`](checker) | `Invoke-SqlEstateAudit.ps1` | Read-only estate auditor: HTML/CSV report, `-InstancesFile`, `-OutputPath`, optional Perfmon and config database. |
 | [`checker`](checker) | `Invoke-SqlEstateChecks_v2.ps1` | **(WIP)** Read-only JSON/console health checks across a list of instances — configuration, backups, integrity, Agent jobs. |
 | [`move-database-objects`](move-database-objects) | `shrinkDbObjects.ps1` | Relocates tables, heaps and indexes (including LOB data) onto a target filegroup, preserving constraints. Used to reclaim space after a shrink, or to move objects between filegroups safely. |
@@ -38,6 +40,7 @@ Get-SqlPlanInsights `
     -Database    "StackOverflow2013" `
     -InspectDatabase `
     -OutFile     ".\plan.json"
+# -OutFile writes that exact path. Add -TimestampOutFile to stamp the filename.
 ```
 
 ```text
@@ -90,7 +93,7 @@ Get-SqlPlanInsights -Path ".\Execution plan.xml" `
 
 # Connect with SQL authentication (via dbatools)
 $cred = Get-Credential
-Get-SqlPlanInsights -ServerInstance "192.168.1.195" -Database "StackOverflow" -SqlCredential $cred
+Get-SqlPlanInsights -Path ".\Execution plan.xml" -ServerInstance "192.168.1.195" -Database "StackOverflow" -SqlCredential $cred
 
 # Tighten CE-mismatch sensitivity
 Get-SqlPlanInsights -Path ".\Execution plan.xml" -CEMismatchRatio 5 -CEMinRows 50
