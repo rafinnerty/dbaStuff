@@ -38,8 +38,9 @@
     parameter overrides the selection (e.g. -Statement "2.1").
   - Top-operators grid shows a shortened Object column ([Table] ([Index])) so the
     object survives console-width truncation.
-  - -OutFile bundles are stamped with the run date/time (plan_yyyyMMdd_HHmmss.json);
-    wait-stats section prints an explicit empty state.
+  - -OutFile writes the exact path supplied (the documented plan.json visualiser
+    workflow). Pass -TimestampOutFile to stamp the filename with the run date/time.
+    Wait-stats section prints an explicit empty state.
   - Fixed the auto-generated OPTIMIZE FOR mitigation scripts producing invalid T-SQL
     for string-typed sniffed parameters: ParameterCompiledValue/RuntimeValue for an
     nvarchar/varchar parameter arrive pre-quoted from the plan XML (N'value'), and
@@ -52,20 +53,24 @@
                                 metrics to the analysis, and automatically generate
                                 plan-forcing scripts if regressions are found.
 
-    License: MIT. See LICENCE in dbastuff folder - https://github.com/rafinnerty/dbaStuff
+    License: MIT. See LICENSE in the repository root - https://github.com/rafinnerty/dbaStuff
 
 .PARAMETER Path
   Path to the .sqlplan or .xml execution plan file to analyze.
 
 .PARAMETER ServerInstance
-  Target SQL Server instance for optional Query Store telemetry / database inspection.
+  Target SQL Server instance. When both -ServerInstance and -Database are supplied,
+  the function connects to read Query Store telemetry for the chosen statement's
+  query/plan hash. Offline file parsing does not connect.
 
 .PARAMETER Database
-  Target database (required with -ServerInstance / -InspectDatabase).
+  Target database. Required with -InspectDatabase. Also required (with
+  -ServerInstance) before any Query Store connection is opened.
 
 .PARAMETER InspectDatabase
   Connect to the database to inspect existing indexes, statistics staleness, and
-  missing-index coverage. Requires -ServerInstance and -Database.
+  missing-index coverage. Requires -ServerInstance and -Database. This is a
+  separate connection from the Query Store telemetry lookup.
 
 .PARAMETER SqlCredential
   PSCredential for SQL Server Authentication (passed through to dbatools).
@@ -78,9 +83,14 @@
 
 .PARAMETER OutFile
   Emit a self-contained sqlplan-insights JSON bundle (plan XML + analysis summary +
-  live-database inspection, including any Query Store regressions) to this path, for
-  loading into the HTML Plan Visualizer. Pair with -InspectDatabase to populate the
-  index / statistics / coverage / Query Store sections.
+  live-database inspection, including any Query Store regressions) to this exact
+  path, for loading into the HTML Plan Visualizer. Pair with -InspectDatabase to
+  populate the index / statistics / coverage sections. Query Store findings are
+  included when -ServerInstance and -Database were also supplied.
+
+.PARAMETER TimestampOutFile
+  When used with -OutFile, append a yyyyMMdd_HHmmss stamp to the filename so
+  successive runs do not overwrite each other (plan.json -> plan_yyyyMMdd_HHmmss.json).
 
 .PARAMETER ShowAllHeuristicMatches
   List every matching operator for heuristic sections instead of deduplicated/grouped findings.
@@ -105,8 +115,9 @@
 
 .EXAMPLE
   $cred = Get-Credential
-  Get-SqlPlanInsights -ServerInstance "192.168.1.195" -Database "StackOverflow" -SqlCredential $cred
+  Get-SqlPlanInsights -Path ".\Execution plan.xml" -ServerInstance "192.168.1.195" -Database "StackOverflow" -SqlCredential $cred
   Connect using SQL Server Authentication (via dbatools) instead of integrated security.
+  -Path is required; supplying -ServerInstance and -Database also opens a Query Store lookup.
 
 .EXAMPLE
   Get-SqlPlanInsights -Path ".\Execution plan.xml" -ShowAllHeuristicMatches
@@ -176,6 +187,9 @@ function Get-SqlPlanInsights {
     # Output: emit a sqlplan-insights JSON bundle for the HTML Plan Visualizer
     [string]$OutFile = '',
 
+    # Opt-in: stamp -OutFile with yyyyMMdd_HHmmss so successive runs do not overwrite
+    [switch]$TimestampOutFile,
+
 
     # Diagnostics
     [switch]$IncludeOperatorRows,
@@ -188,7 +202,7 @@ function Get-SqlPlanInsights {
     [switch]$DebugSargability
   )
 
-  Write-Output 'v10'
+  Write-Verbose 'v10'
 
   if ([string]::IsNullOrWhiteSpace($Path)) {
     throw "No plan file specified. Use -Path to supply a .sqlplan or .xml file."
@@ -234,8 +248,9 @@ function Get-SqlPlanInsights {
 
   function Normalize-XPath ([string]$xpath) {
     if ([string]::IsNullOrWhiteSpace($xpath)) { return $xpath }
-    # When we scope $rootForSelect to a <StmtSimple>, absolute XPaths (starting with / or //)
-    # still evaluate from the document root. Rewrite them to be relative to the chosen statement.
+    # When we scope $rootForSelect to a statement node (StmtSimple / StmtCond / StmtCursor),
+    # absolute XPaths (starting with / or //) still evaluate from the document root.
+    # Rewrite them to be relative to the chosen statement.
     if ($xpath.StartsWith('//')) { return '.' + $xpath }
     if ($xpath.StartsWith('/')) { return '.' + $xpath }
     return $xpath
@@ -386,7 +401,9 @@ function Get-SqlPlanInsights {
   $chosenStmt = $null
   $chosenStmtSummary = $null
   $chosenStmtReason = $null
-  $stmtNodes = $xml.SelectNodes("//sp:StmtSimple",$nsm)
+  # Include StmtCond / StmtCursor as well as StmtSimple. Nested stored-procedure
+  # bodies appear as additional statement nodes whose NodeIds restart at 0.
+  $stmtNodes = $xml.SelectNodes("//sp:StmtSimple | //sp:StmtCond | //sp:StmtCursor",$nsm)
   if ($stmtNodes -and @($stmtNodes).Count -gt 1) {
     $stmtScores = foreach ($s in $stmtNodes) {
       $sid = Get-StmtKey $s   # v10: batch-qualified
@@ -526,18 +543,32 @@ function Get-SqlPlanInsights {
   }
 
   function Get-WarningsText ($relOpNode) {
-    $warningsNode = $relOpNode.SelectSingleNode(".//sp:Warnings",$nsm)
+    # Scope to this operator's own Warnings node so child spills/conversions
+    # do not bubble up onto parents (a Nested Loops should not inherit a
+    # descendant Sort's SpillToTempDb).
+    $warningsNode = $relOpNode.SelectSingleNode("./sp:Warnings",$nsm)
     if (-not $warningsNode) { return $null }
     $warnFlags = @()
     foreach ($attr in $warningsNode.Attributes) {
-      if ($attr.Value -eq "true") { $warnFlags += $attr.Name }
+      if ($attr.Value -eq "true" -or $attr.Value -eq "1") { $warnFlags += $attr.Name }
+    }
+    foreach ($child in @($warningsNode.ChildNodes)) {
+      if ($child.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+      $ln = $child.LocalName
+      if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+      if ($warnFlags -notcontains $ln) { $warnFlags += $ln }
     }
     if ($warnFlags.Count -gt 0) { return ($warnFlags -join ",") }
     return $null
   }
 
+  function Get-NearestStatementNode ($node) {
+    if (-not $node) { return $null }
+    return $node.SelectSingleNode("ancestor-or-self::sp:StmtSimple[1] | ancestor-or-self::sp:StmtCond[1] | ancestor-or-self::sp:StmtCursor[1]",$nsm)
+  }
+
   function Get-StatementInfo ($relOpNode) {
-    $stmt = $relOpNode.SelectSingleNode("ancestor::sp:StmtSimple[1]",$nsm)
+    $stmt = Get-NearestStatementNode $relOpNode
     if (-not $stmt) { return $null }
     $text = $stmt.GetAttribute("StatementText")
     if ($text -and $text.Length -gt 220) { $text = $text.Substring(0,220) + "..." }
@@ -613,6 +644,10 @@ function Get-SqlPlanInsights {
       ActualRebinds = 0
       ActualRewinds = 0
       ActualEndOfScans = 0
+      ActualLogicalReads = 0
+      ActualPhysicalReads = 0
+      ActualCPUms = 0
+      ActualElapsedms = 0
     }
     $keys = @($sum.Keys)
 
@@ -621,6 +656,7 @@ function Get-SqlPlanInsights {
 
     # Collect per-thread ActualRows for readability/skew analysis
     $threadRows = @()
+    $maxElapsed = $null
 
     foreach ($t in $rt) {
       $thr = To-IntOrNull ($t.GetAttribute("Thread"))
@@ -632,11 +668,18 @@ function Get-SqlPlanInsights {
       foreach ($k in $keys) {
         $v = $t.GetAttribute($k)
         if (-not [string]::IsNullOrWhiteSpace($v)) {
-          $sum[$k] += [double]$v
-          $has[$k] = $true
+          if ($k -eq 'ActualElapsedms') {
+            $ev = [double]$v
+            if ($maxElapsed -eq $null -or $ev -gt $maxElapsed) { $maxElapsed = $ev }
+            $has[$k] = $true
+          } else {
+            $sum[$k] += [double]$v
+            $has[$k] = $true
+          }
         }
       }
     }
+    if ($maxElapsed -ne $null) { $sum['ActualElapsedms'] = $maxElapsed }
 
     # Aggregate per-thread rows by Thread id (ShowPlan can emit multiple counters for the same Thread)
     # This prevents duplicate thread IDs in output and makes skew math stable/readable.
@@ -709,7 +752,115 @@ function Get-SqlPlanInsights {
     $o['ThreadAvgRows'] = $avgW
     $o['ThreadSkewMaxAvg'] = $skewMaxAvg
     $o['ThreadSkewMaxMin'] = $skewMaxMin
+
+    # True operator execution count.
+    # Parallel workers each emit ActualExecutions=1 for a single execution, so
+    # summing ActualExecutions across DOP threads inflates Execs (8 threads -> 8).
+    # EstimateRows is already the total across threads for one execution.
+    $execByThread = @{}
+    foreach ($t in @($rt)) {
+      $tid = To-IntOrNull ($t.GetAttribute("Thread"))
+      $ex = To-DoubleOrNull ($t.GetAttribute("ActualExecutions"))
+      if ($tid -eq $null -or $ex -eq $null) { continue }
+      $prev = 0.0
+      if ($execByThread.ContainsKey([int]$tid)) { $prev = [double]$execByThread[[int]$tid] }
+      $execByThread[[int]$tid] = ($prev + [double]$ex)
+    }
+    $workerExecIds = @($execByThread.Keys | Where-Object { $_ -ne 0 -and [double]$execByThread[$_] -gt 0 })
+    $activeExecIds = @($execByThread.Keys | Where-Object { [double]$execByThread[$_] -gt 0 })
+    $isParallelOp = ($par -eq "true" -or $par -eq "1")
+    $effectiveExecs = $null
+    if ($activeExecIds.Count -eq 0) {
+      if ($has['ActualExecutions']) { $effectiveExecs = 0 }
+    } elseif (-not $isParallelOp -or $workerExecIds.Count -le 1) {
+      if ($workerExecIds.Count -eq 1) {
+        $effectiveExecs = [double]$execByThread[$workerExecIds[0]]
+      } elseif ($execByThread.ContainsKey(0)) {
+        $effectiveExecs = [double]$execByThread[0]
+      } else {
+        $effectiveExecs = [double]$execByThread[$activeExecIds[0]]
+      }
+    } else {
+      $workerExecVals = @($workerExecIds | ForEach-Object { [double]$execByThread[$_] })
+      $maxWorkerExec = ($workerExecVals | Measure-Object -Maximum).Maximum
+      $sumWorkerExec = ($workerExecVals | Measure-Object -Sum).Sum
+      if ($maxWorkerExec -le 1) {
+        # One parallel execution spread across DOP workers.
+        $effectiveExecs = 1
+      } else {
+        # Re-executed operator. Inner-side Nested Loops work is partitioned, so
+        # the true count is the sum of worker executions. A parallel operator
+        # re-executed as a unit reports that repeat count on each worker.
+        $innerNl = $false
+        try { $innerNl = [bool](Test-IsNestedLoopsInnerSide $relOpNode) } catch { $innerNl = $false }
+        if ($innerNl) { $effectiveExecs = [double]$sumWorkerExec }
+        else { $effectiveExecs = [double]$maxWorkerExec }
+      }
+    }
+    if ($effectiveExecs -ne $null) {
+      $o['ActualExecutions'] = $effectiveExecs
+      $o['RawActualExecutions'] = $(if ($has['ActualExecutions']) { $sum.ActualExecutions } else { $null })
+    }
+
     return [pscustomobject]$o
+  }
+
+  function Test-IsNestedLoopsInnerSide ($relOpNode) {
+    if (-not $relOpNode) { return $false }
+    $node = $relOpNode
+    while ($node) {
+      $parentRel = $node.ParentNode
+      while ($parentRel -and $parentRel.LocalName -ne 'RelOp') { $parentRel = $parentRel.ParentNode }
+      if (-not $parentRel) { return $false }
+      if ($parentRel.GetAttribute("PhysicalOp") -eq "Nested Loops") {
+        $kids = @()
+        foreach ($d in @($parentRel.SelectNodes(".//sp:RelOp",$nsm))) {
+          $near = $d.ParentNode
+          while ($near -and $near.LocalName -ne 'RelOp') { $near = $near.ParentNode }
+          if ($near -eq $parentRel) { $kids += $d }
+        }
+        if ($kids.Count -ge 2) {
+          $first = $kids[0]
+          if ($relOpNode -eq $first) { return $false }
+          $walk = $relOpNode
+          while ($walk -and $walk -ne $parentRel) {
+            if ($walk -eq $first) { return $false }
+            $walk = $walk.ParentNode
+          }
+          return $true
+        }
+      }
+      $node = $parentRel
+    }
+    return $false
+  }
+
+  function Get-OperatorExecutionMode ($relOpNode) {
+    if (-not $relOpNode) { return $null }
+    $actual = $relOpNode.GetAttribute("ActualExecutionMode")
+    if (-not [string]::IsNullOrWhiteSpace($actual)) { return $actual }
+    $rtMode = $relOpNode.SelectNodes("./sp:RunTimeInformation/sp:RunTimeCountersPerThread",$nsm)
+    foreach ($t in @($rtMode)) {
+      $m = $t.GetAttribute("ActualExecutionMode")
+      if (-not [string]::IsNullOrWhiteSpace($m)) { return $m }
+    }
+    $est = $relOpNode.GetAttribute("EstimatedExecutionMode")
+    if (-not [string]::IsNullOrWhiteSpace($est)) { return $est }
+    $legacy = $relOpNode.GetAttribute("ExecutionMode")
+    if (-not [string]::IsNullOrWhiteSpace($legacy)) { return $legacy }
+    return $null
+  }
+
+  function Get-RowEstTotal ($row) {
+    if ($row -and $row.EstRowsTotal -ne $null -and $row.EstRowsTotal -ne '') { return [double]$row.EstRowsTotal }
+    if ($row -and $row.EstRows -ne $null -and $row.EstRows -ne '') { return [double]$row.EstRows }
+    return $null
+  }
+
+  function Format-RowsVsEstTotal ($actRows, $row) {
+    $estTotal = Get-RowEstTotal $row
+    if ($actRows -eq $null -or $actRows -eq '' -or $estTotal -eq $null -or [double]$estTotal -eq 0) { return '' }
+    return (F3 (([double]$actRows) / [double]$estTotal))
   }
 
   # Returns $true when the first argument of $fnName(...) in $expr is a column reference
@@ -988,7 +1139,12 @@ function Get-SqlPlanInsights {
       $s = $kr.GetAttribute("Schema")
       $d = $kr.GetAttribute("Database")
       $txt = (@($d,$s,$t,$c) | Where-Object { $_ -and $_ -ne "" }) -join "."
-      if ($txt) { $keys += $txt }
+      if (-not $txt) { continue }
+      $asc = $null
+      if ($kr.ParentNode) { $asc = $kr.ParentNode.GetAttribute("Ascending") }
+      $dir = "ASC"
+      if ($asc -eq "false" -or $asc -eq "0") { $dir = "DESC" }
+      $keys += ("{0} {1}" -f $txt, $dir)
     }
     if ($keys.Count -gt 0) { return ($keys -join ", ") }
     return $null
@@ -1114,16 +1270,34 @@ function Get-SqlPlanInsights {
     return $p
   }
 
-  function Get-DirectChildRelOps ($relOpNode) {
-    $kids = @()
-    $desc = $relOpNode.SelectNodes(".//*[local-name()='RelOp']",$nsm)
-    if (-not $desc -or @($desc).Count -eq 0) { return $kids }
-    foreach ($d in $desc) {
-      if ($d -eq $relOpNode) { continue }
-      $nearest = Get-NearestRelOpAncestor $d
-      if ($nearest -eq $relOpNode) { $kids += $d }
+  function Get-RelOpKey ($relOpNode) {
+    if (-not $relOpNode) { return "" }
+    $nid = [string]$relOpNode.GetAttribute("NodeId")
+    $st = Get-StatementInfo $relOpNode
+    $sid = if ($st) { [string]$st.StatementId } else { "" }
+    return ("{0}|{1}" -f $sid, $nid)
+  }
+
+  # One-pass parent/child RelOp map. Avoids rescanning descendants on every
+  # Get-DirectChildRelOps call (self-cost, height, merge-join sort scoping).
+  $script:directChildRelOpMap = @{}
+  foreach ($rel in @($relOps)) {
+    $parentRel = Get-NearestRelOpAncestor $rel
+    if (-not $parentRel) { continue }
+    $pk = [string][System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($parentRel)
+    if (-not $script:directChildRelOpMap.ContainsKey($pk)) {
+      $script:directChildRelOpMap[$pk] = @()
     }
-    return $kids
+    $script:directChildRelOpMap[$pk] = @($script:directChildRelOpMap[$pk]) + @($rel)
+  }
+
+  function Get-DirectChildRelOps ($relOpNode) {
+    if (-not $relOpNode) { return @() }
+    $pk = [string][System.Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($relOpNode)
+    if ($script:directChildRelOpMap.ContainsKey($pk)) {
+      return @($script:directChildRelOpMap[$pk])
+    }
+    return @()
   }
 
   # --- NEW: Find max depth for reversed (left-to-right) indentation ---
@@ -1131,7 +1305,8 @@ function Get-SqlPlanInsights {
   $nodeHeightMap = @{}
   
   function Get-NodeHeight([System.Xml.XmlNode]$node) {
-      $id = $node.GetAttribute("NodeId")
+      $id = Get-RelOpKey $node
+      if ([string]::IsNullOrWhiteSpace($id) -or $id -eq '|') { $id = [string]$node.GetAttribute("NodeId") }
       if ([string]::IsNullOrWhiteSpace($id)) { return 0 }
       if ($nodeHeightMap.ContainsKey($id)) { return $nodeHeightMap[$id] }
 
@@ -1178,7 +1353,8 @@ function Get-SqlPlanInsights {
 
       # --- UPDATED: Left-to-Right Funnel Indentation ---
       # --- UPDATED: Left-to-Right Funnel Indentation with Node Leaders ---
-      $reversedDepth = if ($nodeIdString -and $nodeHeightMap.ContainsKey($nodeIdString)) { $nodeHeightMap[$nodeIdString] } else { 0 }
+      $heightKey = Get-RelOpKey $op
+      $reversedDepth = if ($heightKey -and $nodeHeightMap.ContainsKey($heightKey)) { $nodeHeightMap[$heightKey] } elseif ($nodeIdString -and $nodeHeightMap.ContainsKey($nodeIdString)) { $nodeHeightMap[$nodeIdString] } else { 0 }
       
       # Define operators that dictate major execution phases
       $isLeader = $physical -match "Hash Match|Nested Loops|Merge Join|Sort"
@@ -1195,7 +1371,17 @@ function Get-SqlPlanInsights {
           $indent = ("  " * $reversedDepth) + "-> "
           $displayPhysical = $indent + $physical
       }
-      if ($isLookup) { $displayPhysical = $displayPhysical + " (Key Lookup)" }
+      if ($isLookup) {
+        $lookupKind = "Key Lookup"
+        if ($physical -match "RID") { $lookupKind = "RID Lookup" }
+        else {
+          $accessProbe = Get-AccessDetails $op
+          if ($accessProbe -and $accessProbe.AccessType -eq "RID Lookup") { $lookupKind = "RID Lookup" }
+        }
+        if ($displayPhysical -notmatch [regex]::Escape($lookupKind)) {
+          $displayPhysical = $displayPhysical + " ($lookupKind)"
+        }
+      }
 
 
 
@@ -1209,6 +1395,7 @@ function Get-SqlPlanInsights {
       $actRows = $null; $actRowsOut = $null; $actRowsWork = $null
       $threadRows = $null; $workerThreads = $null; $tMin = $null; $tMax = $null; $tAvg = $null; $tSkewMA = $null; $tSkewMM = $null
       $execs = $null; $rowsRead = $null; $rebinds = $null; $rewinds = $null
+      $logicalReads = $null; $cpuMs = $null; $elapsedMs = $null
       if ($rt) {
         if ($rt.PSObject.Properties.Name -contains "ActualRows") { $actRows = [double]$rt.ActualRows }
         if ($rt.PSObject.Properties.Name -contains "ActualRowsOut") { $actRowsOut = if ($rt.ActualRowsOut -ne $null -and $rt.ActualRowsOut -ne '') { [double]$rt.ActualRowsOut } else { $null } }
@@ -1224,27 +1411,44 @@ function Get-SqlPlanInsights {
         if ($rt.PSObject.Properties.Name -contains "ActualRowsRead") { $rowsRead = [double]$rt.ActualRowsRead }
         if ($rt.PSObject.Properties.Name -contains "ActualRebinds") { $rebinds = [double]$rt.ActualRebinds }
         if ($rt.PSObject.Properties.Name -contains "ActualRewinds") { $rewinds = [double]$rt.ActualRewinds }
+        if ($rt.PSObject.Properties.Name -contains "ActualLogicalReads") { $logicalReads = [double]$rt.ActualLogicalReads }
+        if ($rt.PSObject.Properties.Name -contains "ActualCPUms") { $cpuMs = [double]$rt.ActualCPUms }
+        if ($rt.PSObject.Properties.Name -contains "ActualElapsedms") { $elapsedMs = [double]$rt.ActualElapsedms }
       }
 
       $executed = $null
       if ($execs -ne $null) { $executed = ($execs -gt 0) }
 
+      # EstimateRows is per-execution; ActualRows is the total across executions.
+      # Nested Loops inner sides (and any operator with Execs > 1) must compare
+      # like-for-like: per-exec actuals vs EstimateRows.
+      $actRowsPerExec = $actRows
+      $estRowsTotal = $estRows
+      if ($execs -ne $null -and $execs -gt 1 -and $actRows -ne $null) {
+        $actRowsPerExec = $actRows / $execs
+      }
+      if ($execs -ne $null -and $execs -gt 1 -and $estRows -ne $null) {
+        $estRowsTotal = $estRows * $execs
+      }
+      $cmpEst = $estRows
+      $cmpAct = $actRowsPerExec
+
       $ratio = $null
       $direction = $null
-      if ($estRows -ne $null -and $actRows -ne $null -and $estRows -ge 0 -and $actRows -ge 0) {
-        if ($estRows -eq 0 -and $actRows -eq 0) { $ratio = 1.0 }
-        elseif (($estRows -eq 0 -and $actRows -gt 0) -or ($actRows -eq 0 -and $estRows -gt 0)) { $ratio = [double]::PositiveInfinity }
-        elseif ($estRows -gt 0 -and $actRows -gt 0) {
-          $ratio = [math]::Max($estRows / $actRows,$actRows / $estRows)
-          $direction = if ($actRows -gt $estRows) { "under-est" } else { "over-est" }
+      if ($cmpEst -ne $null -and $cmpAct -ne $null -and $cmpEst -ge 0 -and $cmpAct -ge 0) {
+        if ($cmpEst -eq 0 -and $cmpAct -eq 0) { $ratio = 1.0 }
+        elseif (($cmpEst -eq 0 -and $cmpAct -gt 0) -or ($cmpAct -eq 0 -and $cmpEst -gt 0)) { $ratio = [double]::PositiveInfinity }
+        elseif ($cmpEst -gt 0 -and $cmpAct -gt 0) {
+          $ratio = [math]::Max($cmpEst / $cmpAct,$cmpAct / $cmpEst)
+          $direction = if ($cmpAct -gt $cmpEst) { "under-est" } else { "over-est" }
         }
       }
 
       $severity = $null
-      if ($ratio -ne $null -and $ratio -ne [double]::PositiveInfinity -and $estRows -ne $null -and $actRows -ne $null) {
+      if ($ratio -ne $null -and $ratio -ne [double]::PositiveInfinity -and $cmpEst -ne $null -and $cmpAct -ne $null) {
     
     # 1. Base Scale: How big is the mismatch?
-    $scale = [math]::Log10([math]::Max($estRows, $actRows) + 1)
+    $scale = [math]::Log10([math]::Max($cmpEst, $cmpAct) + 1)
     $baseSeverity = [math]::Log10($ratio) * ($scale + 1)
 
     # 2. True Volume: How many rows did the CPU actually have to touch?
@@ -1296,9 +1500,14 @@ function Get-SqlPlanInsights {
       # RowsRead can appear on many non-access operators in runtime counters; for readability
       # only surface it for true access operators (Scan/Seek/Lookup). Otherwise leave it blank.
       if ($rowsRead -ne $null) {
-        $readOps = @('Index Scan','Clustered Index Scan','Index Seek','Clustered Index Seek','Table Scan','Key Lookup','RID Lookup')
+        $readOps = @('Index Scan','Clustered Index Scan','Index Seek','Clustered Index Seek','Table Scan','Key Lookup','RID Lookup','Columnstore Index Scan','Clustered Columnstore Index Scan','Columnstore Index Seek')
         if ($readOps -notcontains $physical) { $rowsRead = $null }
       }
+
+      $execMode = Get-OperatorExecutionMode $op
+      $actualJoinType = $null
+      $adaptive = $op.SelectSingleNode("./sp:AdaptiveJoin",$nsm)
+      if ($adaptive) { $actualJoinType = $adaptive.GetAttribute("ActualJoinType") }
       [pscustomobject]@{
         NodeId = $nodeId
         StatementId = if ($st) { $st.StatementId } else { "" }
@@ -1317,7 +1526,9 @@ function Get-SqlPlanInsights {
 
 
         EstRows = $estRows
+        EstRowsTotal = $estRowsTotal
         ActRows = $actRows
+        ActRowsPerExec = $actRowsPerExec
         ActRowsOut = $actRowsOut
         ActRowsWork = $actRowsWork
         ThreadRows = $threadRows
@@ -1332,6 +1543,11 @@ function Get-SqlPlanInsights {
         Rebinds = $rebinds
         Rewinds = $rewinds
         Executed = $executed
+        LogicalReads = $logicalReads
+        CpuMs = $cpuMs
+        ElapsedMs = $elapsedMs
+        ExecutionMode = $execMode
+        ActualJoinType = $actualJoinType
 
         Ratio = $ratio
         Direction = $direction
@@ -1366,7 +1582,12 @@ function Get-SqlPlanInsights {
   function Parse-SortKeyToken ([string]$token) {
     if ([string]::IsNullOrWhiteSpace($token)) { return $null }
     $t = $token.Trim()
-    # Token format produced by Get-SortKeys: db.schema.table.column (best effort)
+    $dir = "ASC"
+    if ($t -match '^(.*?)\s+(ASC|DESC)\s*$') {
+      $t = $Matches[1].Trim()
+      $dir = $Matches[2].ToUpperInvariant()
+    }
+    # Token format produced by Get-SortKeys: db.schema.table.column [ASC|DESC]
     $parts = $t -split '\.'
     if ($parts.Count -lt 2) { return $null }
     $col = $parts[-1]
@@ -1378,7 +1599,7 @@ function Get-SqlPlanInsights {
     } else {
       $table = $parts[0]
     }
-    return [pscustomobject]@{ Table = $table; Column = $col }
+    return [pscustomobject]@{ Table = $table; Column = $col; Direction = $dir }
   }
 
   function Normalize-FullTable ([string]$t) {
@@ -1397,20 +1618,52 @@ function Get-SqlPlanInsights {
   return $raw
 }
 
-  function Index-KeyPrefixMatches ([string]$indexKeyCols,[string[]]$wantedCols) {
+  function Index-KeyPrefixMatches ([string]$indexKeyCols,[string[]]$wantedCols, [string[]]$wantedDirs) {
     if ([string]::IsNullOrWhiteSpace($indexKeyCols)) { return $false }
     if (-not $wantedCols -or $wantedCols.Count -eq 0) { return $false }
     # indexKeyCols format from inspection: [Col] ASC, [Col2] DESC ...
     $idxCols = @()
+    $idxDirs = @()
     foreach ($seg in ($indexKeyCols -split ',\s*')) {
       $m = [regex]::Match($seg,'\[([^\]]+)\]')
-      if ($m.Success) { $idxCols += $m.Groups[1].Value }
+      if ($m.Success) {
+        $idxCols += $m.Groups[1].Value
+        if ($seg -match '(?i)\bDESC\b') { $idxDirs += 'DESC' } else { $idxDirs += 'ASC' }
+      }
     }
     if ($idxCols.Count -lt $wantedCols.Count) { return $false }
+
+    $forward = $true
+    $reverse = $true
     for ($i=0; $i -lt $wantedCols.Count; $i++) {
-      if ($idxCols[$i] -ne $wantedCols[$i]) { return $false }
+      if ($idxCols[$i] -ne $wantedCols[$i]) { $forward = $false; $reverse = $false; break }
+      if ($wantedDirs -and $wantedDirs.Count -eq $wantedCols.Count) {
+        $want = $wantedDirs[$i]
+        if ([string]::IsNullOrWhiteSpace($want)) { $want = 'ASC' }
+        if ($idxDirs[$i] -ne $want) { $forward = $false }
+        $opp = if ($want -eq 'DESC') { 'ASC' } else { 'DESC' }
+        if ($idxDirs[$i] -ne $opp) { $reverse = $false }
+      }
     }
-    return $true
+    # Forward order, or a fully reversed scan of the same keys (all directions flipped).
+    return ($forward -or $reverse)
+  }
+
+  function Get-DeterministicIndexName ([string]$prefix, [string]$tableName, [string[]]$keyCols) {
+    $safeTable = ($tableName -replace '[^A-Za-z0-9_]', '_')
+    $safeKeys = (($keyCols | ForEach-Object { $_ -replace '[^A-Za-z0-9_]', '_' }) -join '_')
+    $raw = ("{0}|{1}" -f $tableName, (($keyCols | ForEach-Object { $_ }) -join ','))
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try {
+      $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($raw))
+    } finally {
+      $sha.Dispose()
+    }
+    $hex = ([BitConverter]::ToString($hashBytes) -replace '-', '').Substring(0,8).ToLowerInvariant()
+    $name = ("{0}_{1}_{2}_{3}" -f $prefix, $safeTable, $safeKeys, $hex) -replace '_+', '_'
+    $name = $name.Trim('_')
+    if ($name.Length -gt 120) { $name = $name.Substring(0,120).Trim('_') }
+    return $name
   }
 
   # Capture the ORDER BY keys required by Sort operators. We'll later compare these against
@@ -1418,32 +1671,34 @@ function Get-SqlPlanInsights {
   $sortOrderNeeds = @()
   $sortOpsForHints = @($operatorRows | Where-Object { $_.PhysicalOp -match '^Sort$' -and -not [string]::IsNullOrWhiteSpace($_.SortKeys) })
   if ($sortOpsForHints.Count -gt 0) {
-    $byTableCols = @{}
-    $byTableNodeIds = @{}
+    # Keep keys per Sort operator. Merging unrelated Sorts on the same table
+    # produced composite suggestions that matched neither ORDER BY.
     foreach ($sop in $sortOpsForHints) {
-      $sopNodeId = $sop.NodeId
+      $cols = New-Object System.Collections.Generic.List[string]
+      $dirs = New-Object System.Collections.Generic.List[string]
+      $tbl = $null
       foreach ($tok in @($sop.SortKeys -split ',\s*')) {
         $x = Parse-SortKeyToken $tok
         if (-not $x) { continue }
-        $tbl = Normalize-FullTable $x.Table
-        if (-not $tbl) { continue }
-
-        if (-not $byTableCols.ContainsKey($tbl)) {
-          $byTableCols[$tbl] = New-Object System.Collections.Generic.List[string]
-          $byTableNodeIds[$tbl] = New-Object 'System.Collections.Generic.HashSet[int]'
+        $thisTbl = Normalize-FullTable $x.Table
+        if (-not $thisTbl) { continue }
+        if (-not $tbl) { $tbl = $thisTbl }
+        if ($thisTbl -ne $tbl) { continue }
+        if (-not $cols.Contains($x.Column)) {
+          [void]$cols.Add($x.Column)
+          $d = if ($x.Direction) { $x.Direction } else { 'ASC' }
+          [void]$dirs.Add($d)
         }
-
-        if (-not $byTableCols[$tbl].Contains($x.Column)) { [void]$byTableCols[$tbl].Add($x.Column) }
-        if ($null -ne $sopNodeId -and $sopNodeId -ne '') { [void]$byTableNodeIds[$tbl].Add([int]$sopNodeId) }
       }
-    }
-
-    foreach ($k in $byTableCols.Keys) {
-      $cols = @($byTableCols[$k])
-      if ($cols.Count -gt 0) {
+      if ($tbl -and $cols.Count -gt 0) {
         $nodeIds = @()
-        if ($byTableNodeIds.ContainsKey($k)) { $nodeIds = @($byTableNodeIds[$k] | Sort-Object) }
-        $sortOrderNeeds += [pscustomobject]@{ FullTable = $k; Columns = $cols; SortNodeIds = $nodeIds }
+        if ($null -ne $sop.NodeId -and $sop.NodeId -ne '') { $nodeIds = @([int]$sop.NodeId) }
+        $sortOrderNeeds += [pscustomobject]@{
+          FullTable = $tbl
+          Columns = @($cols)
+          Directions = @($dirs)
+          SortNodeIds = $nodeIds
+        }
       }
     }
   }
@@ -1514,7 +1769,7 @@ try {
   # -----------------------------
   # -----------------------------
   # Estimated self-cost (delta) per operator
-  #   EstSelfCost = EstTotalSubtreeCost - max(child EstTotalSubtreeCost)
+  #   EstSelfCost = EstTotalSubtreeCost - sum(direct child EstTotalSubtreeCost)
   # Notes:
   # - ShowPlan XML does not always use a <Children> container. Child <RelOp> nodes
   #   are typically nested under the physical operator element (e.g. <Top>, <Sort>, <NestedLoops>, etc.).
@@ -1545,21 +1800,27 @@ try {
     $pkTmp = ("{0}|{1}" -f $stmtIdKey,[string]$nodeIdKey)
     $hasKidsByKey[$pkTmp] = $true
 
-    $maxChild = $null
+    $sumChild = 0.0
+    $anyChildCost = $false
     foreach ($k in $kids) {
       $cid = $k.GetAttribute("NodeId")
       if ([string]::IsNullOrWhiteSpace($cid)) { continue }
 
-      $ck = ("{0}|{1}" -f $stmtIdKey,[string]$cid)
+      $childStmt = Get-StatementInfo $k
+      $childStmtId = if ($childStmt) { [string]$childStmt.StatementId } else { $stmtIdKey }
+      $ck = ("{0}|{1}" -f $childStmtId,[string]$cid)
+      if (-not $costByKey.ContainsKey($ck)) {
+        $ck = ("{0}|{1}" -f $stmtIdKey,[string]$cid)
+      }
       if ($costByKey.ContainsKey($ck)) {
-        $c = [double]$costByKey[$ck]
-        if ($maxChild -eq $null -or $c -gt $maxChild) { $maxChild = $c }
+        $sumChild += [double]$costByKey[$ck]
+        $anyChildCost = $true
       }
     }
 
-    if ($maxChild -ne $null) {
+    if ($anyChildCost) {
       $pk = ("{0}|{1}" -f $stmtIdKey,[string]$nodeIdKey)
-      $childMaxByKey[$pk] = $maxChild
+      $childMaxByKey[$pk] = $sumChild
     }
   }
 
@@ -1572,16 +1833,16 @@ try {
 
     $pk = ("{0}|{1}" -f [string]$r.StatementId,[string]$r.NodeId)
     $tot = [double]$r.EstCost
-    $childMax = $null
-    if ($childMaxByKey.ContainsKey($pk)) { $childMax = [double]$childMaxByKey[$pk] }
+    $childSum = $null
+    if ($childMaxByKey.ContainsKey($pk)) { $childSum = [double]$childMaxByKey[$pk] }
 
     $hasKids = $false
     if ($hasKidsByKey.ContainsKey($pk)) { $hasKids = [bool]$hasKidsByKey[$pk] }
 
-    $self = if ($childMax -eq $null) {
+    $self = if ($childSum -eq $null) {
       if ($hasKids) { 0.0 } else { $tot }
     } else {
-      [math]::Max(0.0,($tot - $childMax))
+      [math]::Max(0.0,($tot - $childSum))
     }
     $r | Add-Member -NotePropertyName HasKids -NotePropertyValue $hasKids -Force
     $r | Add-Member -NotePropertyName EstSelfCost -NotePropertyValue $self -Force
@@ -1629,9 +1890,12 @@ try {
     }
   }
 
-  # High-risk parameter sensitivity candidates (needs both compiled + runtime values)
+  # Parameter sniffing: any compiled-vs-runtime difference, including strings/dates.
+  # Numeric ValueRatio is still computed for display, but is no longer the gate.
   $psIssues = @($parameterSensitivity | Where-Object {
-      $_.RuntimeValue -and $_.CompiledValue -and $_.ValueRatio -ne $null -and $_.ValueRatio -ge 2
+      -not [string]::IsNullOrWhiteSpace($_.RuntimeValue) -and
+      -not [string]::IsNullOrWhiteSpace($_.CompiledValue) -and
+      ($_.RuntimeValue.Trim() -ne $_.CompiledValue.Trim())
     })
 
   # Potential multi-column stats candidates from predicates (per table)
@@ -1704,10 +1968,15 @@ try {
   Where-Object {
     $_.ActRows -ne $null -and $_.EstRows -ne $null -and
     $_.Executed -ne $false -and
-    $_.ActRows -gt 0 -and $_.EstRows -gt 0 -and
     $_.Ratio -ne $null -and
-    $_.Ratio -ge $CEMismatchRatio -and
-    ([math]::Max($_.ActRows,$_.EstRows) -ge $CEMinRows)
+    (
+      ($_.Ratio -ge $CEMismatchRatio) -or
+      ($_.Ratio -eq [double]::PositiveInfinity)
+    ) -and
+    (
+      ([math]::Max($(if ($_.ActRowsPerExec -ne $null) { [double]$_.ActRowsPerExec } else { [double]$_.ActRows }), [double]$_.EstRows) -ge $CEMinRows) -or
+      (([double]$_.ActRows -eq 0 -or [double]$_.EstRows -eq 0) -and ([math]::Max([double]$_.ActRows, [double]$_.EstRows) -ge $CEMinRows))
+    )
   } |
   ForEach-Object {
     $likely = @()
@@ -1809,7 +2078,7 @@ try {
       if ($inequalityCols.Count -gt 0) { $keyCols += $inequalityCols }
 
       $safeTable = ($table -replace '[\[\]]','')
-      $ixName = "IX_Tune_{0}_{1}" -f $safeTable,([guid]::NewGuid().ToString("N").Substring(0,8))
+      $ixName = Get-DeterministicIndexName "IX_Tune" $safeTable $keyCols
 
       $keySql = ($keyCols | ForEach-Object { "[{0}]" -f $_ }) -join ", "
       $incSql = ($includeCols | ForEach-Object { "[{0}]" -f $_ }) -join ", "
@@ -1861,7 +2130,10 @@ try {
       $incSql = ($incArray | ForEach-Object { "[{0}]" -f $_ }) -join ", "
       
       $safeTable = $base.FullTable.Split('.')[-1].Trim('[', ']')
-      $ixName = "IX_Tune_{0}_{1}" -f $safeTable,([guid]::NewGuid().ToString("N").Substring(0,8))
+      $mergedKeyCols = @()
+      if ($base.EqualityCols) { $mergedKeyCols += $base.EqualityCols }
+      if ($base.InequalityCols) { $mergedKeyCols += $base.InequalityCols }
+      $ixName = Get-DeterministicIndexName "IX_Tune" $safeTable $mergedKeyCols
 
       $keySql = @()
       if ($base.EqualityCols.Count -gt 0) { $keySql += ($base.EqualityCols | ForEach-Object { "[{0}]" -f $_ }) }
@@ -1910,18 +2182,40 @@ try {
         Detail = "Nested Loops with output rows $rows. If outer input is large, consider Hash/Merge join or indexing to support seeks."
       }
     }
-    if ($op.PhysicalOp -eq "Merge Join" -and $sortOps.Count -gt 0) {
-      $joinChecks += [pscustomobject]@{
-        NodeId = $op.NodeId
-        Join = $op.PhysicalOp
-        Signal = "merge join + sort(s)"
-        Rows = $rows
-        Execs = $execs
-        Object = $op.Object
-        Detail = "Merge Join often wants ordered inputs. Sorts present; consider indexes on join keys to provide order and avoid sorts."
+    if ($op.PhysicalOp -eq "Merge Join") {
+      $mjRel = $null
+      foreach ($cand in @($relOps)) {
+        if ([string]$cand.GetAttribute("NodeId") -ne [string]$op.NodeId) { continue }
+        $cst = Get-StatementInfo $cand
+        $csid = if ($cst) { [string]$cst.StatementId } else { "" }
+        if ($csid -eq [string]$op.StatementId) { $mjRel = $cand; break }
+      }
+      $sortChild = $false
+      if ($mjRel) {
+        foreach ($kid in @(Get-DirectChildRelOps $mjRel)) {
+          $kPhys = $kid.GetAttribute("PhysicalOp")
+          if ($kPhys -match "Sort") { $sortChild = $true; break }
+          if ($kPhys -eq "Parallelism") {
+            foreach ($gk in @(Get-DirectChildRelOps $kid)) {
+              if ($gk.GetAttribute("PhysicalOp") -match "Sort") { $sortChild = $true; break }
+            }
+          }
+          if ($sortChild) { break }
+        }
+      }
+      if ($sortChild) {
+        $joinChecks += [pscustomobject]@{
+          NodeId = $op.NodeId
+          Join = $op.PhysicalOp
+          Signal = "merge join + sort(s)"
+          Rows = $rows
+          Execs = $execs
+          Object = $op.Object
+          Detail = "Merge Join has a Sort on a direct input. Consider indexes on join keys to provide order and avoid the sort."
+        }
       }
     }
-    if ($op.PhysicalOp -eq "Hash Match" -and $rows -ne $null -and $rows -ge 200000) {
+    if ($op.PhysicalOp -eq "Hash Match" -and $op.LogicalOp -match "Join" -and $rows -ne $null -and $rows -ge 200000) {
       $joinChecks += [pscustomobject]@{
         NodeId = $op.NodeId
         Join = $op.PhysicalOp
@@ -1933,6 +2227,7 @@ try {
       }
     }
     if ($op.PhysicalOp -eq "Adaptive Join") {
+      $ajt = if ($op.ActualJoinType) { $op.ActualJoinType } else { "unknown" }
       $joinChecks += [pscustomobject]@{
         NodeId = $op.NodeId
         Join = $op.PhysicalOp
@@ -1940,11 +2235,11 @@ try {
         Rows = $rows
         Execs = $execs
         Object = $op.Object
-        Detail = "Adaptive Join chosen. Ensure statistics are good; parameter sensitivity can push it to a suboptimal join type. If CE mismatches exist, the join algorithm can flip across executions."
+        Detail = ("Adaptive Join chosen (ActualJoinType={0}). Ensure statistics are good; parameter sensitivity can push it to a suboptimal join type. If CE mismatches exist, the join algorithm can flip across executions." -f $ajt)
       }
     }
   }
-  $joinChecks = @($joinChecks | Sort-Object NodeId -Unique)
+  $joinChecks = @($joinChecks | Sort-Object @{ Expression = { "{0}|{1}" -f $_.NodeId, $_.Signal } } -Unique)
 
 
 
@@ -1969,40 +2264,50 @@ try {
   if (@($manyToManyMergeSignals).Count -gt 0) {
     # Add to joinChecks (avoid duplicates)
     $joinChecks += $manyToManyMergeSignals
-    $joinChecks = @($joinChecks | Sort-Object NodeId -Unique)
+    $joinChecks = @($joinChecks | Sort-Object @{ Expression = { "{0}|{1}" -f $_.NodeId, $_.Signal } } -Unique)
   }
 
-  # Spill detection (operator-level) from Warnings subtree with Quantification
+  # Spill detection (operator-level) from this operator's own Warnings node.
+  # ShowPlan records WritesToTempDb / ReadsFromTempDb (8 KB pages) on
+  # HashSpillDetails / SortSpillDetails, and SpillLevel on SpillToTempDb.
   $spillSignals = @()
   try {
-    $spillRelOps = Select-Nodes (".//sp:RelOp[.//sp:Warnings//*[contains(translate(local-name(),'SPILL','spill'),'spill')]]")
+    $spillRelOps = Select-Nodes (".//sp:RelOp[./sp:Warnings]")
     foreach ($r in @($spillRelOps)) {
       $nid = [int]$r.GetAttribute("NodeId")
       $phys = $r.GetAttribute("PhysicalOp")
       if ($phys -notmatch '(?i)sort' -and $phys -notmatch '(?i)hash match') { continue }
-      
-      $warnNodes = $r.SelectNodes(".//sp:Warnings//*",$nsm)
+
+      $warnRoot = $r.SelectSingleNode("./sp:Warnings",$nsm)
+      if (-not $warnRoot) { continue }
+      $warnNodes = $warnRoot.SelectNodes("./*",$nsm)
       $names = @()
       $maxPages = 0
       $maxLevel = 0
+      $writes = 0
+      $reads = 0
 
       foreach ($wn in @($warnNodes)) {
         $ln = $wn.LocalName
-        if ($ln -match "(?i)spill") { 
-            $names += $ln 
-            $p = To-DoubleOrNull ($wn.GetAttribute("SpilledPages"))
+        if ($ln -match "(?i)spill") {
+            $names += $ln
             $l = To-DoubleOrNull ($wn.GetAttribute("SpillLevel"))
-            if ($p -gt $maxPages) { $maxPages = $p }
-            if ($l -gt $maxLevel) { $maxLevel = $l }
+            if ($l -ne $null -and $l -gt $maxLevel) { $maxLevel = $l }
+            $w = To-DoubleOrNull ($wn.GetAttribute("WritesToTempDb"))
+            $rd = To-DoubleOrNull ($wn.GetAttribute("ReadsFromTempDb"))
+            if ($w -ne $null -and $w -gt $writes) { $writes = $w }
+            if ($rd -ne $null -and $rd -gt $reads) { $reads = $rd }
         }
       }
       $names = @($names | Sort-Object -Unique)
-      
+      if ($names.Count -eq 0) { continue }
+      $maxPages = [math]::Max($writes, $reads)
+
       $detail = ""
       if ($maxPages -gt 0) {
           $mb = [math]::Round(($maxPages * 8) / 1024, 2)
-          $detail = "Spilled $maxPages pages (~$mb MB) at Level $maxLevel. "
-          
+          $detail = ("Spilled {0} pages written / {1} pages read (~{2} MB) at Level {3}. " -f $writes, $reads, $mb, $maxLevel)
+
           if ($maxPages -gt 5000) {
               $detail += "SEVERE. Try OPTION (MIN_GRANT_PERCENT = 5) or higher to force a larger memory grant."
           } else {
@@ -2010,6 +2315,7 @@ try {
           }
       } else {
           $detail = "Warnings: " + ($names -join ", ")
+          if ($maxLevel -gt 0) { $detail += (" (SpillLevel {0})" -f $maxLevel) }
       }
 
       $spillSignals += [pscustomobject]@{
@@ -2025,15 +2331,20 @@ try {
   $parallelSkewSignals = @()
   $skewScanned = 0
   try {
-    $rtRelOps = Select-Nodes (".//sp:RelOp[sp:RunTimeInformation/sp:RunTimeCountersPerThread]")
+    $rtRelOps = Select-Nodes (".//sp:RelOp[@Parallel='true' or @Parallel='1'][sp:RunTimeInformation/sp:RunTimeCountersPerThread]")
     foreach ($r in @($rtRelOps)) {
       $threads = $r.SelectNodes("./sp:RunTimeInformation/sp:RunTimeCountersPerThread",$nsm)
       if ($threads -eq $null) { continue }
-      $rows = @()
+      $rowsByThread = @{}
       foreach ($t in @($threads)) {
+        $tid = To-IntOrNull ($t.GetAttribute("Thread"))
         $ar = $t.GetAttribute("ActualRows")
-        if ($ar -ne $null -and $ar -ne "") { $rows += [double]$ar }
+        if ($tid -eq $null -or $ar -eq $null -or $ar -eq "") { continue }
+        $rowsByThread[[int]$tid] = ([double]$rowsByThread[[int]$tid] + [double]$ar)
       }
+      $workerIds = @($rowsByThread.Keys | Where-Object { $_ -ne 0 })
+      $useIds = if ($workerIds.Count -gt 0) { $workerIds } else { @($rowsByThread.Keys) }
+      $rows = @($useIds | ForEach-Object { [double]$rowsByThread[$_] })
       if ($rows.Count -lt 2) { continue }
       $skewScanned++
       $total = ($rows | Measure-Object -Sum).Sum
@@ -2074,6 +2385,41 @@ try {
     }
   } catch {}
 
+  # Dedicated ShowPlan warnings that are easy to miss in the operator Warnings column
+  $planWarningFindings = @()
+  try {
+    $cns = Select-Nodes ".//sp:ColumnsWithNoStatistics"
+    foreach ($w in @($cns)) {
+      $rel = $w.SelectSingleNode("ancestor::sp:RelOp[1]",$nsm)
+      $nid = if ($rel) { To-IntOrNull ($rel.GetAttribute("NodeId")) } else { $null }
+      $cols = @($w.SelectNodes(".//sp:ColumnReference",$nsm) | ForEach-Object {
+        (@($_.GetAttribute("Table"), $_.GetAttribute("Column")) | Where-Object { $_ }) -join "."
+      })
+      $planWarningFindings += [pscustomobject]@{
+        NodeId = $nid
+        Warning = "ColumnsWithNoStatistics"
+        Detail = if ($cols.Count -gt 0) { ($cols -join ", ") } else { "One or more columns have no statistics; CE may guess." }
+      }
+    }
+    $noj = Select-Nodes ".//sp:Warnings[@NoJoinPredicate='true' or @NoJoinPredicate='1'] | .//sp:NoJoinPredicate"
+    $qpNoJoin = Select-Single "//sp:QueryPlan[@NoJoinPredicate='1' or @NoJoinPredicate='true']"
+    if ((@($noj).Count -gt 0) -or $qpNoJoin) {
+      $planWarningFindings += [pscustomobject]@{
+        NodeId = $null
+        Warning = "NoJoinPredicate"
+        Detail = "QueryPlan reports NoJoinPredicate. A join without a predicate becomes a cartesian product and can explode row counts."
+      }
+    }
+    $unm = Select-Nodes ".//sp:UnmatchedIndexes | .//sp:Warnings[@UnmatchedIndexes='true' or @UnmatchedIndexes='1']"
+    foreach ($w in @($unm)) {
+      $planWarningFindings += [pscustomobject]@{
+        NodeId = $null
+        Warning = "UnmatchedIndexes"
+        Detail = "Plan contains UnmatchedIndexes. Parameterization or indexed-view matching did not line up with available indexes."
+      }
+    }
+  } catch {}
+
   # Operator red flags
   $operatorRedFlags = @()
   foreach ($op in $operatorRows) {
@@ -2098,13 +2444,15 @@ try {
   $operatorRedFlags = @($operatorRedFlags | Sort-Object NodeId)
 
   # Predicate SARGability checks (heuristic)
-  $rawSargIssues = @()
+  # Use a List so nested Add-SargIssue can mutate the collection. Array += inside
+  # a nested function writes a local copy and silently drops the finding.
+  $rawSargIssues = New-Object System.Collections.Generic.List[object]
   
   function Add-SargIssue ([int]$nodeId,[string]$kind,[string]$expr) {
     if ([string]::IsNullOrWhiteSpace($expr)) { return }
     $short = if ($expr.Length -gt 220) { $expr.Substring(0,220) + "..." } else { $expr }
     $cleanKind = $kind -replace "\s*\(non-SARGable\)\s*","" -replace "\s*\(often non-SARGable\)\s*","" -replace "\s*\(non-SARGable likely\)\s*",""
-    $rawSargIssues += [pscustomobject]@{ NodeId = $nodeId; Issue = $cleanKind; Expression = $short }
+    [void]$rawSargIssues.Add([pscustomobject]@{ NodeId = $nodeId; Issue = $cleanKind; Expression = $short })
   }
 
   foreach ($op in $operatorRows) {
@@ -2123,11 +2471,15 @@ try {
   }
 
   $scalarOps = Select-Nodes ("//sp:ScalarOperator[@ScalarString]")
-  $searchParam = @($parameterSensitivity | Where-Object { $_.Name -match "@Search" } | Select-Object -First 1)
-  $searchVal = $null
-  if ($searchParam) { $searchVal = if (-not [string]::IsNullOrWhiteSpace($searchParam.RuntimeValue)) { $searchParam.RuntimeValue } else { $searchParam.CompiledValue } }
-  $searchLeadingWildcard = $false
-  if ($searchVal -and ($searchVal -match "(?i)N?'%")) { $searchLeadingWildcard = $true }
+  $paramValueByName = @{}
+  foreach ($ps in @($parameterSensitivity)) {
+    if ([string]::IsNullOrWhiteSpace($ps.Name)) { continue }
+    $pval = if (-not [string]::IsNullOrWhiteSpace($ps.RuntimeValue)) { $ps.RuntimeValue } else { $ps.CompiledValue }
+    $paramValueByName[$ps.Name] = $pval
+    $bare = $ps.Name.TrimStart('@')
+    $paramValueByName[$bare] = $pval
+    $paramValueByName[('@' + $bare)] = $pval
+  }
 
   foreach ($soNode in $scalarOps) {
     $expr = $soNode.GetAttribute("ScalarString")
@@ -2143,8 +2495,15 @@ try {
       Add-SargIssue $nid $ciLabel $expr
     }
 
-    if (($expr -match "(?i)\blike\s*\[?@Search\]?") -and $searchLeadingWildcard) {
-      Add-SargIssue $nid "leading wildcard LIKE via @Search" ($expr + "  -- @Search=" + $searchVal)
+    $likeParamMatch = [regex]::Match($expr, '(?i)\blike\s*\[?(@[A-Za-z0-9_]+)\]?')
+    if ($likeParamMatch.Success) {
+      $likeParamName = $likeParamMatch.Groups[1].Value
+      $likeParamVal = $null
+      if ($paramValueByName.ContainsKey($likeParamName)) { $likeParamVal = $paramValueByName[$likeParamName] }
+      elseif ($paramValueByName.ContainsKey($likeParamName.TrimStart('@'))) { $likeParamVal = $paramValueByName[$likeParamName.TrimStart('@')] }
+      if ($likeParamVal -and ($likeParamVal -match "(?i)N?'%")) {
+        Add-SargIssue $nid ("leading wildcard LIKE via {0}" -f $likeParamName) ($expr + "  -- " + $likeParamName + "=" + $likeParamVal)
+      }
     }
 
     if ($expr -match "(?i)\bLIKE\s+N?'%[^']*'") {
@@ -2208,7 +2567,7 @@ try {
 
           if ([string]::IsNullOrWhiteSpace($issue)) { continue }   # suppressed hint
 
-          $rawSargIssues += [pscustomobject]@{ NodeId = $op.NodeId; Issue = $issue; Expression = $short }
+          [void]$rawSargIssues.Add([pscustomobject]@{ NodeId = $op.NodeId; Issue = $issue; Expression = $short })
         }
       }
     }
@@ -2737,12 +3096,18 @@ ORDER BY o.FullTable, st.name;
             $ixInc = @()
             if ($ix.IncludeCols) { $ixInc = ($ix.IncludeCols -split ",") | ForEach-Object { $_.Trim() } }
 
-            # naive check: needKeys is prefix of ixKeys (best case) OR subset (good enough)
+            # Covering requires the suggested keys to be a leading prefix, in order.
+            # (B, A) does not cover (A, B).
             $needKeysQ = $needKeys | ForEach-Object { "[{0}]" -f $_ }
             $needIncQ = $needInc | ForEach-Object { "[{0}]" -f $_ }
 
             $keysSubset = $true
-            foreach ($k in $needKeysQ) { if ($ixKeys -notcontains $k) { $keysSubset = $false; break } }
+            if ($ixKeys.Count -lt @($needKeysQ).Count) { $keysSubset = $false }
+            else {
+              for ($ki = 0; $ki -lt @($needKeysQ).Count; $ki++) {
+                if ($ixKeys[$ki] -ne @($needKeysQ)[$ki]) { $keysSubset = $false; break }
+              }
+            }
 
             $incSubset = $true
             foreach ($c in $needIncQ) { if ($ixInc -notcontains $c -and $ixKeys -notcontains $c) { $incSubset = $false; break } }
@@ -2832,13 +3197,15 @@ ORDER BY o.FullTable, st.name;
     foreach ($need in $sortOrderNeeds) {
       $k = $need.FullTable
       $cols = @($need.Columns)
+      $dirs = @()
+      if ($need.PSObject.Properties.Name -contains 'Directions') { $dirs = @($need.Directions) }
       if (-not $k -or $cols.Count -eq 0) { continue }
 
       $coveringIndexNames = @()
       if ($InspectDatabase -and $dbInspection -and $dbInspection.Indexes) {
         $idxs = @($dbInspection.Indexes | Where-Object { $_.FullTable -eq $k })
         foreach ($ix in $idxs) {
-          if (Index-KeyPrefixMatches $ix.KeyCols $cols) {
+          if (Index-KeyPrefixMatches $ix.KeyCols $cols $dirs) {
             $coveringIndexNames += $ix.IndexName
           }
         }
@@ -2907,7 +3274,7 @@ ORDER BY o.FullTable, st.name;
       $includeGapNote = ''
       if ($covered -and $InspectDatabase -and $dbInspection -and $dbInspection.Indexes -and $desiredIncludeCols.Count -gt 0) {
         $idxsForGap = @($dbInspection.Indexes | Where-Object { $_.FullTable -eq $k })
-        $candidates = @($idxsForGap | Where-Object { Index-KeyPrefixMatches $_.KeyCols $cols })
+        $candidates = @($idxsForGap | Where-Object { Index-KeyPrefixMatches $_.KeyCols $cols $dirs })
 
         # v10: clustering-key columns live at the leaf of every nonclustered
         # index on the table, so they can never force a lookup and must not be
@@ -2964,7 +3331,13 @@ if (-not $covered) {
   $idxName = ($idxName -replace '_+','_').Trim('_')
   if ($idxName.Length -gt 120) { $idxName = $idxName.Substring(0,120) }
 
-  $keyList = ($cols | ForEach-Object { '[' + $_ + '] ASC' }) -join ', '
+  $keyParts = @()
+  for ($ci = 0; $ci -lt $cols.Count; $ci++) {
+    $d = 'ASC'
+    if ($dirs -and $ci -lt $dirs.Count -and -not [string]::IsNullOrWhiteSpace($dirs[$ci])) { $d = $dirs[$ci] }
+    $keyParts += ('[' + $cols[$ci] + '] ' + $d)
+  }
+  $keyList = ($keyParts -join ', ')
 
   $includeCols = @($desiredIncludeCols)
 
@@ -3028,6 +3401,7 @@ if (-not $covered) {
     ParallelSkewSignals = $parallelSkewSignals
     ManyToManyMergeSignals = $manyToManyMergeSignals
     PlanAffectingConvertSignals = $planAffectingConvertSignals
+    PlanWarningFindings = $planWarningFindings
     PredicateConvertImplicitCount = @($operatorRows | Where-Object { $_.HasConvertImplicit }).Count
     ExpressionConvertImplicit = $expressionConvertImplicit
     SargabilityIssues = $sargabilityIssues
@@ -3064,8 +3438,13 @@ if (-not $covered) {
     if ($chosenStmtSummary.StatementText) { Write-Host ("StatementText: {0}" -f $chosenStmtSummary.StatementText) -ForegroundColor DarkGray }
   }
 
-  # --- NEW: Query Store Telemetry Bridge ---
+  # --- Query Store Telemetry Bridge ---
+  # Gated: a connection is opened only when -ServerInstance AND -Database are
+  # supplied and the chosen statement exposes QueryHash / QueryPlanHash.
+  # -InspectDatabase is a separate connection used for index/stats inventory.
   if ($ServerInstance -and $Database -and $queryHash -and $queryPlanHash) {
+    Write-Host ""
+    Write-Host ("Query Store: connecting to {0} / {1} (read-only telemetry for QueryHash {2})." -f $ServerInstance, $Database, $queryHash) -ForegroundColor DarkCyan
     try {
       $connectParams = @{
         SqlInstance            = $ServerInstance
@@ -3090,18 +3469,18 @@ if (-not $covered) {
       try {
       $cmd = $conn.CreateCommand()
       $cmd.CommandText = @"
-      SELECT TOP 1
-          rs.count_executions,
-          CAST((rs.avg_duration / 1000.0) AS DECIMAL(18,2)) AS avg_duration_ms,
-          CAST((rs.max_duration / 1000.0) AS DECIMAL(18,2)) AS max_duration_ms,
-          CAST((rs.avg_cpu_time / 1000.0) AS DECIMAL(18,2)) AS avg_cpu_ms,
-          rs.avg_logical_io_reads AS avg_logical_reads
+      SELECT
+          SUM(rs.count_executions) AS count_executions,
+          CAST((SUM(rs.avg_duration * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0) AS DECIMAL(18,2)) AS avg_duration_ms,
+          CAST((MAX(rs.max_duration) / 1000.0) AS DECIMAL(18,2)) AS max_duration_ms,
+          CAST((SUM(rs.avg_cpu_time * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0) AS DECIMAL(18,2)) AS avg_cpu_ms,
+          CAST((SUM(rs.avg_logical_io_reads * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0)) AS DECIMAL(18,2)) AS avg_logical_reads
       FROM sys.query_store_query qs
       JOIN sys.query_store_plan p ON qs.query_id = p.query_id
       JOIN sys.query_store_runtime_stats rs ON p.plan_id = rs.plan_id
       WHERE qs.query_hash = CONVERT(VARBINARY(8), @QueryHash, 1)
         AND p.query_plan_hash = CONVERT(VARBINARY(8), @QueryPlanHash, 1)
-      ORDER BY rs.last_execution_time DESC;
+        AND rs.execution_type = 0;
 "@
       $p1 = $cmd.CreateParameter(); $p1.ParameterName = '@QueryHash';     $p1.Value = $queryHash;     [void]$cmd.Parameters.Add($p1)
       $p2 = $cmd.CreateParameter(); $p2.ParameterName = '@QueryPlanHash'; $p2.Value = $queryPlanHash; [void]$cmd.Parameters.Add($p2)
@@ -3130,14 +3509,16 @@ if (-not $covered) {
           SELECT TOP 1
               p.plan_id,
               qs.query_id,
-              CAST((rs.avg_cpu_time / 1000.0) AS DECIMAL(18,2)) AS hist_avg_cpu_ms
+              CAST((SUM(rs.avg_cpu_time * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0) AS DECIMAL(18,2)) AS hist_avg_cpu_ms
           FROM sys.query_store_query qs
           JOIN sys.query_store_plan p ON qs.query_id = p.query_id
           JOIN sys.query_store_runtime_stats rs ON p.plan_id = rs.plan_id
           WHERE qs.query_hash = CONVERT(VARBINARY(8), @QueryHash, 1)
             AND p.query_plan_hash <> CONVERT(VARBINARY(8), @QueryPlanHash, 1)
-            AND (rs.avg_cpu_time / 1000.0) < (@CpuMs * 0.5) -- Look for plans at least 50% cheaper
-          ORDER BY rs.avg_cpu_time ASC;
+            AND rs.execution_type = 0
+          GROUP BY p.plan_id, qs.query_id
+          HAVING (SUM(rs.avg_cpu_time * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0) < (@CpuMs * 0.5)
+          ORDER BY hist_avg_cpu_ms ASC;
 "@
           $r1 = $cmdReg.CreateParameter(); $r1.ParameterName = '@QueryHash';     $r1.Value = $queryHash;     [void]$cmdReg.Parameters.Add($r1)
           $r2 = $cmdReg.CreateParameter(); $r2.ParameterName = '@QueryPlanHash'; $r2.Value = $queryPlanHash; [void]$cmdReg.Parameters.Add($r2)
@@ -3147,7 +3528,7 @@ if (-not $covered) {
               Write-Host ""
               Write-Host " [!] PLAN REGRESSION DETECTED (Query Store)" -ForegroundColor Magenta
               Write-Host (" - A historical plan (PlanId: {0}) averaged only {1:N2} ms of CPU (50%+ less than current)." -f $rdrReg["plan_id"], $rdrReg["hist_avg_cpu_ms"]) -ForegroundColor Gray
-              Write-Host " - To instantly revert to the better historical plan, run:" -ForegroundColor DarkGray
+              Write-Host " - After testing and monitoring, you can force the historical plan with:" -ForegroundColor DarkGray
               Write-Host ("   EXEC sp_query_store_force_plan @query_id = {0}, @plan_id = {1};" -f $rdrReg["query_id"], $rdrReg["plan_id"]) -ForegroundColor Cyan
 
               # capture for the -OutFile JSON bundle (reader still open)
@@ -3195,16 +3576,20 @@ if (-not $covered) {
       if ([System.IO.Path]::IsPathRooted($OutFile)) { $outFull = [System.IO.Path]::GetFullPath($OutFile) }
       else { $outFull = [System.IO.Path]::GetFullPath((Join-Path (Get-Location -PSProvider FileSystem).ProviderPath $OutFile)) }
     } catch { $outFull = $OutFile }
-    # v10: stamp the bundle filename with the run date/time so successive runs
-    # don't overwrite each other (plan.json -> plan_20260713_142530.json).
-    try {
-      $outDir = [System.IO.Path]::GetDirectoryName($outFull)
-      $outBase = [System.IO.Path]::GetFileNameWithoutExtension($outFull)
-      $outExt = [System.IO.Path]::GetExtension($outFull)
-      if ([string]::IsNullOrWhiteSpace($outExt)) { $outExt = ".json" }
-      $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
-      $outFull = [System.IO.Path]::Combine($outDir, ("{0}_{1}{2}" -f $outBase, $stamp, $outExt))
-    } catch { }
+    # Honour the exact -OutFile path by default so the documented plan.json
+    # visualiser workflow and caller scripts keep working. -TimestampOutFile
+    # restores the optional stamped filename (plan.json -> plan_yyyyMMdd_HHmmss.json).
+    if ($TimestampOutFile) {
+      try {
+        $outDir = [System.IO.Path]::GetDirectoryName($outFull)
+        $outBase = [System.IO.Path]::GetFileNameWithoutExtension($outFull)
+        $outExt = [System.IO.Path]::GetExtension($outFull)
+        if ([string]::IsNullOrWhiteSpace($outExt)) { $outExt = ".json" }
+        $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+        if ([string]::IsNullOrWhiteSpace($outDir)) { $outDir = (Get-Location -PSProvider FileSystem).ProviderPath }
+        $outFull = [System.IO.Path]::Combine($outDir, ("{0}_{1}{2}" -f $outBase, $stamp, $outExt))
+      } catch { }
+    }
     Write-Host ("[-OutFile] Writing sqlplan-insights bundle -> {0}" -f $outFull) -ForegroundColor Cyan
     try {
       if (-not $xmlText) { Write-Warning "[-OutFile] Plan XML is empty; the bundle will not load without a -Path plan." }
@@ -3261,25 +3646,27 @@ if (-not $covered) {
          (@($missingIndexGroups).Count),(@($missingIndexes).Count),($referenceLinks.PSObject.Properties.Count)) -ForegroundColor DarkCyan
   }
 
-$mismatches = $operatorRows | Where-Object { 
-    $_.ActRows -ne $null -and 
-    $_.Ratio -gt $CEMismatchRatio -and 
-    $_.ActRows -gt $CEMinRows 
-} | Sort-Object -Property Ratio -Descending | 
-Select-Object -Property NodeId, 
-                        PhysicalOp, 
-                        EstRows, 
-                        ActRows, 
-                        @{ Name = 'Ratio'; Expression = { F2 $_.Ratio } }, 
-                        Object
-
-if ($mismatches) {
+# Unified with $cardinalityIssues: same >= thresholds, skip unexecuted operators,
+# and do not claim "no mismatches" on estimated plans that have no actual rows.
+if (-not $hasRuntimeStats) {
+    Write-Host ""
+    Write-Host "Cardinality Estimate Mismatches: n/a (estimated plan or no runtime row counts)" -ForegroundColor DarkCyan
+} elseif (@($cardinalityIssues).Count -gt 0) {
     Write-Host ""
     Write-Host "Significant Cardinality Estimate Mismatches Detected:" -ForegroundColor Yellow
-    $mismatches | Format-Table -AutoSize
+    $cardinalityIssues | Sort-Object Ratio -Descending | Select-Object NodeId, PhysicalOp,
+        @{ n = 'EstRows'; e = { F0 $_.EstRows } },
+        @{ n = 'EstTotal'; e = { if ($_.EstRowsTotal -ne $null) { F0 $_.EstRowsTotal } else { F0 $_.EstRows } } },
+        @{ n = 'ActRows'; e = { F0 $_.ActRows } },
+        @{ n = 'ActPerExec'; e = { if ($_.ActRowsPerExec -ne $null) { F0 $_.ActRowsPerExec } else { '' } } },
+        @{ n = 'Execs'; e = { F0 $_.Execs } },
+        @{ n = 'Ratio'; e = { if ($_.Ratio -eq [double]::PositiveInfinity) { 'inf' } else { F2 $_.Ratio } } },
+        Object | Format-Table -AutoSize
+    Write-Host "  Note: EstRows is per execution; ActRows is the total across executions. When Execs > 1 the ratio compares per-execution actuals (ActPerExec) with EstRows." -ForegroundColor DarkGray
+} else {
+    Write-Host ""
+    Write-Host "No Cardinality Estimate Mismatches Detected" -ForegroundColor Yellow
 }
-else { Write-Host ""
-       Write-Host "No Cardinality Estimate Mismatches Detected" -ForegroundColor Yellow}
 
 # wait stats
 # v10: use the statement-scoped selector (not $xml directly) so multi-batch
@@ -3350,9 +3737,10 @@ else {
 
     Write-Host ""
     # Memory grant analysis (heuristic)
-    $mgGranted = $null; $mgMaxUsed = $null
+    $mgGranted = $null; $mgMaxUsed = $null; $mgRequested = $null
     try { $mgGranted = [double]$memoryGrantInfo.GrantedKB } catch {}
     try { $mgMaxUsed = [double]$memoryGrantInfo.MaxUsedKB } catch {}
+    try { $mgRequested = [double]$memoryGrantInfo.RequestedKB } catch {}
     if ($mgGranted -and $mgGranted -gt 0 -and $mgMaxUsed -ne $null) {
       $wastePct = (($mgGranted - $mgMaxUsed) / $mgGranted) * 100.0
       $underPct = 0.0
@@ -3360,6 +3748,13 @@ else {
       $mgNotes = New-Object System.Collections.Generic.List[string]
       if ($wastePct -ge 50) { $mgNotes.Add("high grant waste") }
       if ($underPct -gt 0) { $mgNotes.Add("possible undergrant/spill risk") }
+      if ($mgRequested -ne $null -and $mgRequested -gt 0 -and $mgGranted -lt ($mgRequested * 0.8)) {
+        $shortPct = (($mgRequested - $mgGranted) / $mgRequested) * 100.0
+        $mgNotes.Add(("granted {0}% less than requested" -f (F2 $shortPct)))
+      }
+      if (@($spillSignals).Count -gt 0 -or @($spillLikely).Count -gt 0) {
+        $mgNotes.Add("spill detected (grant may have been insufficient even if MaxUsed <= Granted)")
+      }
       if ($mgFeedback -ne "n/a" -and $mgFeedback -match "Adjust") { $mgNotes.Add("MG feedback active") }
       $noteText = if ($mgNotes.Count -gt 0) { (" (" + ($mgNotes -join "; ") + ")") } else { "" }
       Write-Host ("Memory grant analysis: WastePct={0}% UnderPct={1}%{2}" -f (F2 $wastePct),(F2 $underPct),$noteText)
@@ -3387,8 +3782,8 @@ else {
   @{ n = 'EstRows'; e = { F0 $_.EstRows } },
   @{ n = 'ActOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '') { F0 $_.ActRowsOut } else { '' } } },
   @{ n = 'ActWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '') { F0 $_.ActRowsWork } else { '' } } },
-  @{ n = 'RatioOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsOut) / ([double]$_.EstRows)) } else { '' } } },
-  @{ n = 'RatioWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsWork) / ([double]$_.EstRows)) } else { '' } } },
+  @{ n = 'RatioOut'; e = { Format-RowsVsEstTotal $_.ActRowsOut $_ } },
+  @{ n = 'RatioWork'; e = { Format-RowsVsEstTotal $_.ActRowsWork $_ } },
   @{ n = 'RowsRead'; e = { F0 $_.RowsRead } },
   @{ n = 'Execs'; e = { F0 $_.Execs } },
   @{ n = 'Access'; e = { $_.Access } },
@@ -3423,8 +3818,8 @@ else {
     @{ n = 'EstRows'; e = { F0 $_.EstRows } },
     @{ n = 'ActOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '') { F0 $_.ActRowsOut } else { '' } } },
     @{ n = 'ActWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '') { F0 $_.ActRowsWork } else { '' } } },
-    @{ n = 'RatioOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsOut) / ([double]$_.EstRows)) } else { '' } } },
-    @{ n = 'RatioWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsWork) / ([double]$_.EstRows)) } else { '' } } },
+    @{ n = 'RatioOut'; e = { Format-RowsVsEstTotal $_.ActRowsOut $_ } },
+    @{ n = 'RatioWork'; e = { Format-RowsVsEstTotal $_.ActRowsWork $_ } },
     @{ n = 'RowsRead'; e = { F0 $_.RowsRead } },
     @{ n = 'Execs'; e = { F0 $_.Execs } },
     @{ n = 'Access'; e = { $_.Access } },
@@ -3514,7 +3909,10 @@ else {
   # Build a quick NodeId -> operator lookup for richer heuristic summaries
   $opMap = @{}
   foreach ($r in $operatorRows) {
-    if ($r.NodeId -ne $null) { $opMap["$($r.NodeId)"] = $r }
+    if ($r.NodeId -ne $null) {
+      $opMap["$($r.NodeId)"] = $r
+      $opMap[("{0}|{1}" -f $r.StatementId, $r.NodeId)] = $r
+    }
   }
 
   Write-Host "Join strategy sanity checks (heuristic):" -ForegroundColor Yellow
@@ -3702,6 +4100,33 @@ else {
   }
 
   Write-Host ""
+  Write-Host "Execution mode / adaptive join / runtime counters:" -ForegroundColor Yellow
+  $modeRows = @($operatorRows | Where-Object {
+      -not [string]::IsNullOrWhiteSpace($_.ExecutionMode) -or
+      -not [string]::IsNullOrWhiteSpace($_.ActualJoinType) -or
+      $_.LogicalReads -ne $null -or $_.CpuMs -ne $null -or $_.ElapsedMs -ne $null
+    } | Sort-Object NodeId)
+  if ($modeRows.Count -gt 0) {
+    $modeRows | Select-Object NodeId, PhysicalOp, ExecutionMode, ActualJoinType,
+      @{ n = 'LogicalReads'; e = { F0 $_.LogicalReads } },
+      @{ n = 'CpuMs'; e = { F0 $_.CpuMs } },
+      @{ n = 'ElapsedMs'; e = { F0 $_.ElapsedMs } } |
+      Select-Object -First ([math]::Max($TopOperators, 25)) |
+      Format-Table -AutoSize
+    Write-Host "  Note: ExecutionMode is Row or Batch. Adaptive Join ActualJoinType is the runtime choice (Nested Loops or Hash Match). Logical reads / CPU / elapsed come from RunTimeCountersPerThread when present." -ForegroundColor DarkGray
+  } else {
+    Write-Host " - (no ExecutionMode, ActualJoinType, or per-operator runtime counters in this plan)" -ForegroundColor DarkGray
+  }
+
+  Write-Host ""
+  Write-Host "ShowPlan warnings (ColumnsWithNoStatistics / NoJoinPredicate / UnmatchedIndexes):" -ForegroundColor Yellow
+  if (@($planWarningFindings).Count -gt 0) {
+    $planWarningFindings | Select-Object NodeId,Warning,Detail | Format-Table -AutoSize -Wrap
+  } else {
+    Write-Host " - (none detected)" -ForegroundColor DarkGray
+  }
+
+  Write-Host ""
   Write-Host "Implicit conversion signals (PlanAffectingConvert):" -ForegroundColor Yellow
   if (@($planAffectingConvertSignals).Count -gt 0) {
     $planAffectingConvertSignals | Select-Object StatementId,Issue,Expression | Format-Table -AutoSize
@@ -3757,17 +4182,15 @@ Write-Host ""
   if ($hasParameterSensitivePlan) {
     Write-Host " - Parameter Sensitive Plan optimization detected in plan XML."
   }
-  if (@($psIssues).Count -gt 0) {
-    $psIssues | Select-Object Name,DataType,CompiledValue,RuntimeValue,@{ n = 'ValueRatio'; e = { F2 $_.ValueRatio } } | Format-Table -AutoSize
-  } elseif (@($parameterSensitivity).Count -gt 0) {
+  if (@($parameterSensitivity).Count -gt 0) {
     $parameterSensitivity | Select-Object Name,DataType,CompiledValue,RuntimeValue,@{ n = 'ValueRatio'; e = { if ($_.ValueRatio -ne $null) { F2 $_.ValueRatio } else { '' } } } | Format-Table -AutoSize
+    if (@($psIssues).Count -gt 0) {
+      Write-Host (" - {0} parameter(s) have compiled values that differ from runtime values (strings, dates, and numerics)." -f @($psIssues).Count) -ForegroundColor DarkYellow
+    }
     $missingRuntime = @($parameterSensitivity | Where-Object { [string]::IsNullOrWhiteSpace($_.RuntimeValue) }).Count
     if ($missingRuntime -gt 0) {
       Write-Host " - Note: Some parameters lack ParameterRuntimeValue in this plan XML. If possible, save an *actual* plan (Include Actual Execution Plan) and re-export it." -ForegroundColor DarkGray
-    } else {
-      Write-Host " - Note: ValueRatio is calculated only for numeric parameters; blanks are normal for strings/dates or non-numeric formatting." -ForegroundColor DarkGray
     }
-
   } else {
     Write-Host " - (none detected)" -ForegroundColor DarkGray
   }
@@ -3890,8 +4313,8 @@ Write-Host ""
                     $overlaps = @()
                     foreach ($ex in $existingForTable) {
                         $exCols = @()
-                        if ($ex.KeyCols)     { $exCols += ($ex.KeyCols     -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } }
-                        if ($ex.IncludeCols) { $exCols += ($ex.IncludeCols -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } }
+                        if ($ex.KeyCols)     { $exCols += ($ex.KeyCols     -split ',') | ForEach-Object { (($_ -replace '\s+(ASC|DESC)\s*$','') -replace '[\[\]]','').Trim().ToLowerInvariant() } }
+                        if ($ex.IncludeCols) { $exCols += ($ex.IncludeCols -split ',') | ForEach-Object { (($_ -replace '[\[\]]','').Trim().ToLowerInvariant()) } }
                         $exCols = $exCols | Where-Object { $_ } | Select-Object -Unique
                         if ($exCols.Count -gt 0) {
                             $common = @($sortCols | Where-Object { $exCols -contains $_ })
@@ -4027,8 +4450,8 @@ Write-Host ""
       @{ n = 'EstRows'; e = { F0 $_.EstRows } },
       @{ n = 'ActOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '') { F0 $_.ActRowsOut } else { '' } } },
       @{ n = 'ActWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '') { F0 $_.ActRowsWork } else { '' } } },
-      @{ n = 'RatioOut'; e = { if ($_.ActRowsOut -ne $null -and $_.ActRowsOut -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsOut) / ([double]$_.EstRows)) } else { '' } } },
-      @{ n = 'RatioWork'; e = { if ($_.ActRowsWork -ne $null -and $_.ActRowsWork -ne '' -and $_.EstRows -ne $null -and $_.EstRows -ne '' -and [double]$_.EstRows -ne 0) { F3 (([double]$_.ActRowsWork) / ([double]$_.EstRows)) } else { '' } } },
+      @{ n = 'RatioOut'; e = { Format-RowsVsEstTotal $_.ActRowsOut $_ } },
+      @{ n = 'RatioWork'; e = { Format-RowsVsEstTotal $_.ActRowsWork $_ } },
       @{ n = 'RatioBest'; e = { if ($_.Ratio -eq [double]::PositiveInfinity) { "inf" } else { F3 $_.Ratio } } },
       @{ n = 'EstCost'; e = { F2 $_.EstCost } },
       @{ n = 'Access'; e = { $_.Access } },
@@ -4088,11 +4511,21 @@ Write-Host ""
         Write-Host ""
         Write-Host ("NodeId             : {0}" -f $n.NodeId)
         Write-Host ("PhysicalOp         : {0}" -f $n.PhysicalOp)
-        Write-Host ("EstRows            : {0}" -f (F0 $n.EstRows))
+        Write-Host ("EstRows            : {0} (per execution)" -f (F0 $n.EstRows))
+        if ($n.EstRowsTotal -ne $null -and $n.Execs -ne $null -and $n.Execs -gt 1) {
+          Write-Host ("EstRowsTotal       : {0} (EstRows x Execs)" -f (F0 $n.EstRowsTotal))
+        }
         $actOutTxt = if ($n.ActRowsOut -ne $null -and $n.ActRowsOut -ne '') { F0 $n.ActRowsOut } else { 'n/a' }
         $actWorkTxt = if ($n.ActRowsWork -ne $null -and $n.ActRowsWork -ne '') { F0 $n.ActRowsWork } else { 'n/a' }
         Write-Host ("ActRowsOut         : {0}" -f $actOutTxt)
         Write-Host ("ActRowsWork        : {0}" -f $actWorkTxt)
+        Write-Host ("ActRowsTotal       : {0}" -f (F0 $n.ActRows))
+        if ($n.ActRowsPerExec -ne $null) {
+          Write-Host ("ActRowsPerExec     : {0}" -f (F0 $n.ActRowsPerExec))
+        }
+        if ($n.Execs -ne $null) {
+          Write-Host ("Execs              : {0}" -f (F0 $n.Execs))
+        }
 
         # For parallel operators where output rows aren't a single counter, show per-thread ActualRows (readable + obvious)
         if ($n.ThreadRows -and @($n.ThreadRows).Count -gt 1) {
@@ -4114,8 +4547,10 @@ Write-Host ""
           }
         }
 
-        $ratioOutTxt = if ($n.ActRowsOut -ne $null -and $n.EstRows -ne $null -and [double]$n.EstRows -ne 0) { F3 (([double]$n.ActRowsOut) / ([double]$n.EstRows)) } else { 'n/a' }
-        $ratioWorkTxt = if ($n.ActRowsWork -ne $null -and $n.EstRows -ne $null -and [double]$n.EstRows -ne 0) { F3 (([double]$n.ActRowsWork) / ([double]$n.EstRows)) } else { 'n/a' }
+        $ratioOutTxt = Format-RowsVsEstTotal $n.ActRowsOut $n
+        if ([string]::IsNullOrWhiteSpace($ratioOutTxt)) { $ratioOutTxt = 'n/a' }
+        $ratioWorkTxt = Format-RowsVsEstTotal $n.ActRowsWork $n
+        if ([string]::IsNullOrWhiteSpace($ratioWorkTxt)) { $ratioWorkTxt = 'n/a' }
         Write-Host ("RatioOut           : {0}" -f $ratioOutTxt)
         Write-Host ("RatioWork          : {0}" -f $ratioWorkTxt)
 

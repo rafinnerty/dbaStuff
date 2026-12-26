@@ -1,9 +1,9 @@
 /* ============================================================================
-   BEAST QUERY - Get-SqlPlanInsights v9 full-coverage exercise
+   BEAST QUERY - Get-SqlPlanInsights v10 full-coverage exercise
    Target: StackOverflow2013 at COMPATIBILITY_LEVEL 160, SQL Server 2022
    Assumes IX_Posts_OwnerUserId already exists (created in act three).
 
-   Every sin is deliberate. Scorecard of expected v9 sections at the bottom.
+   Every sin is deliberate. Scorecard of expected v10 sections at the bottom.
    Runtime expectation: 1-4 minutes on the Z640. Result set: likely near-empty
    (the Legendary-badge filter sees to that) - the PLAN is the product.
    ============================================================================ */
@@ -54,7 +54,7 @@ BEGIN
     OPTION (
         MAXDOP 8,                                -- SIN 8: DOP pinned
         MAX_GRANT_PERCENT = 0.1,                 -- SIN 9: strangled memory grant -> guaranteed sort/hash spills; exercises GRANT PERCENT hint detection
-        USE HINT('FORCE_LEGACY_CARDINALITY_ESTIMATION')  -- SIN 10: CE 70 at compat 160 -> v9 narrows the source to THIS hint
+        USE HINT('FORCE_LEGACY_CARDINALITY_ESTIMATION')  -- SIN 10: CE 70 at compat 160 -> v10 narrows the source to THIS hint
     );
 END;
 GO
@@ -80,7 +80,7 @@ EXEC dbo.BeastQuery @RepLo = 100, @RepHi = 50000, @Loc = N'%united%', @ViewCount
    (-ShowAllHeuristicMatches earns its keep for once - the grouped view will
     be busy enough that the ungrouped listing is worth seeing.)
 
-   ---- 4. Expected v9 scorecard ---------------------------------------------
+   ---- 4. Expected v10 scorecard ---------------------------------------------
 
    SHOULD FIRE (and why):
    - CE mismatches ................. legacy CE + conversion + sniffed range = garbage estimates
@@ -94,7 +94,9 @@ EXEC dbo.BeastQuery @RepLo = 100, @RepHi = 50000, @Loc = N'%united%', @ViewCount
    - Operator red flags ............ sorts/hashes/rebind patterns from the loops side
    - PlanAffectingConvert .......... ViewCount vs @ViewCountText (nvarchar param cannot be constant-folded)
    - Predicate CONVERT_IMPLICIT .... same conversion, heuristic scan
-   - Key/RID lookups section ....... expect 2 operators: Users ~470k calls, Posts ~1.48M calls (v9 lookup fix validation)
+   - Key/RID lookups section ....... expect 2 operators: Users ~470k calls, Posts ~1.48M calls (RID lookups labelled RID, not Key)
+   - Parameter sniffing ............ compiled vs runtime differences on @RepLo/@RepHi/@Loc, including string @Loc
+   - Leading-wildcard LIKE ......... runtime @Loc = N'%united%' (LIKE @param, not only @Search)
    - Expression CONVERT_IMPLICIT ... Reputation * 1.1 in a Compute Scalar
    - SARGability signals ........... UPPER(Location) + leading-wildcard LIKE
    - Parameter sensitivity ......... compiled (1000000-1000001, 'x') vs runtime (100-50000, '%united%')
