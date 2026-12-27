@@ -33,7 +33,16 @@
                                      and key-column sort direction are all reproduced.
 
     Every CREATE INDEX uses SORT_IN_TEMPDB = ON. Compression is configurable (keep as-is, or
-    force PAGE / ROW / NONE). ONLINE is optional (Enterprise / Developer only).
+    force PAGE / ROW / NONE). ONLINE is optional (Enterprise / Developer / Azure SQL only).
+    When -Online is requested the script queries SERVERPROPERTY('EngineEdition') and fails
+    fast if the instance cannot run online index operations, so invalid ONLINE = ON DDL is
+    never emitted.
+
+    Pre-flight checks (warnings unless noted) cover target-filegroup free space versus the
+    largest object, autogrowth / log headroom, Always On AG membership, replication, CDC,
+    Change Tracking, and leftover ZZ_MoveFG_* partition objects from a previous failed LOB
+    move. Replicated heaps and replicated LOB partition-scheme moves are skipped because
+    those operations are unsafe on published tables.
 
     By DESIGN the default is "script only" - nothing touches the database unless you pass
     -Execute. Always review the generated T-SQL, take a backup, and run in a maintenance
@@ -115,6 +124,21 @@
 .PARAMETER LogToScreen
     Write a progress line to the host as each object is evaluated.
 
+.PARAMETER LogPath
+    Optional path to a log file. Timestamped lines (start, pre-flight warnings, each
+    batch/object outcome, errors, and the final summary) are appended while existing
+    screen output is unchanged. The parent directory is created if needed.
+
+.PARAMETER ContinueOnError
+    During -Execute, record a failed batch and continue with the next object instead of
+    stopping at the first error. Fail-fast remains the default. Remaining batches for the
+    failed object are skipped so a mid-sequence LOB failure does not cascade. A structured
+    summary is always printed on -Execute.
+
+.PARAMETER FunctionsOnly
+    Load the script's helper functions and return without connecting to SQL Server.
+    Used by the Pester tests. Not intended for operational runs.
+
 .EXAMPLE
     # Dry run - generate a reviewable script, change nothing:
     .\shrinkDbObjects.ps1 -SqlInstance SQL01 -Database Sales `
@@ -131,6 +155,12 @@
         -TargetFileGroup DATA_FG2 -SkipAlreadyOnTarget `
         -IncludeTable 'dbo.Orders','dbo.OrderLines' -OrderBy SizeDesc -Execute
 
+.EXAMPLE
+    # Execute with a log file; keep going after a failed object:
+    .\shrinkDbObjects.ps1 -SqlInstance SQL01 -Database Sales `
+        -TargetFileGroup DATA_FG2 -Execute -ContinueOnError `
+        -LogPath .\shrink_sales.log
+
 .NOTES
     Columnstore indexes (clustered and nonclustered) are relocated only when -IncludeColumnstore
     is supplied; otherwise they are skipped with a warning. Rowstore -Compression never applies to
@@ -145,11 +175,13 @@
     LOB-move technique credit: Alex Yumashev / Jitbit,
     "Moving SQL table text/image to a new filegroup" (Update from 2021).
 #>
-[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High', DefaultParameterSetName = 'Run')]
 param(
-    [Parameter(Mandatory)][string]   $SqlInstance,
-    [Parameter(Mandatory)][string]   $Database,
-    [Parameter(Mandatory)][string]   $TargetFileGroup,
+    [Parameter(ParameterSetName = 'Run', Mandatory)][string]   $SqlInstance,
+    [Parameter(ParameterSetName = 'Run', Mandatory)][string]   $Database,
+    [Parameter(ParameterSetName = 'Run', Mandatory)]
+    [Parameter(ParameterSetName = 'FunctionsOnly')]
+    [string]   $TargetFileGroup,
     [ValidateSet('AsIs', 'Page', 'Row', 'None')][string] $Compression = 'AsIs',
     [switch]   $Online,
     [int]      $MaxDop,
@@ -171,14 +203,43 @@ param(
     [switch]   $ReportOnly,             # classify + size every object; emit no DDL
     [string]   $ReportCsvPath,          # optional: export the per-object report to CSV
     [switch]   $IncludeColumnstore,     # also relocate clustered/nonclustered columnstore indexes
-    [switch]   $LogToScreen
+    [switch]   $LogToScreen,
+    [string]   $LogPath,
+    [switch]   $ContinueOnError,
+    [Parameter(ParameterSetName = 'FunctionsOnly', Mandatory)]
+    [switch]   $FunctionsOnly
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+$script:LogPathResolved = $null
+if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+    $script:LogPathResolved = $LogPath
+    $logDir = Split-Path -Path $script:LogPathResolved -Parent
+    if (-not [string]::IsNullOrWhiteSpace($logDir) -and -not (Test-Path -LiteralPath $logDir)) {
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    }
+}
+
+function Write-ShrinkLog {
+    param(
+        [string]$Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'SUMMARY')][string]$Level = 'INFO'
+    )
+    if ([string]::IsNullOrWhiteSpace($script:LogPathResolved)) { return }
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -LiteralPath $script:LogPathResolved -Value $line -Encoding UTF8
+}
+
+function Write-ShrinkWarning {
+    param([string]$Message)
+    Write-Warning $Message
+    Write-ShrinkLog -Message $Message -Level 'WARN'
+}
+
 if ($LowPriorityAbortAfterMinutes -gt 0 -and -not $Online) {
-    Write-Warning "-LowPriorityAbortAfterMinutes is ignored unless -Online is also specified."
+    Write-ShrinkWarning "-LowPriorityAbortAfterMinutes is ignored unless -Online is also specified."
 }
 
 # --------------------------------------------------------------------------------------------
@@ -299,7 +360,8 @@ function Get-BoundaryLiteral {
     if ([string]::IsNullOrWhiteSpace($TypeName)) { return $null }
     switch -Regex ($TypeName.ToLowerInvariant()) {
         '^(tinyint|smallint|int|bigint|bit|decimal|numeric|money|smallmoney|float|real)$' { '0' ; break }
-        '^(date|datetime|datetime2|smalldatetime|datetimeoffset)$' { "'20000101'" ; break }
+        '^(date|datetime|datetime2|smalldatetime)$' { "'20000101'" ; break }
+        '^datetimeoffset$' { "'20000101 00:00:00 +00:00'" ; break }
         '^time$' { "'00:00:00'" ; break }
         '^uniqueidentifier$' { "'00000000-0000-0000-0000-000000000000'" ; break }
         '^(binary|varbinary)$' { '0x00' ; break }
@@ -458,12 +520,365 @@ function ConvertTo-Rows {
     return @($Result)
 }
 
+$lobUnsafeTypes = @('text', 'ntext', 'image', 'xml', 'timestamp', 'rowversion',
+                    'geography', 'geometry', 'hierarchyid', 'sql_variant')
+
+$fixedWidthTypes = @('bit', 'tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric',
+                     'money', 'smallmoney', 'float', 'real', 'date', 'time', 'datetime',
+                     'datetime2', 'smalldatetime', 'datetimeoffset', 'uniqueidentifier',
+                     'char', 'nchar', 'binary', 'timestamp', 'rowversion')
+
+function Test-PartitionLegal {
+    param($Col)
+    if ($null -eq $Col) { return $false }
+    if ([bool]$Col.IsComputed) { return $false }
+    # Alias and CLR types cannot be partitioning columns (CREATE PARTITION FUNCTION).
+    if (Test-AliasOrClrType $Col) { return $false }
+    $tn = Get-BaseTypeName $Col
+    if ($lobUnsafeTypes -contains $tn) { return $false }
+    if ($tn -in @('varchar','nvarchar','varbinary') -and [int]$Col.MaxLength -eq -1) { return $false }
+    return $true
+}
+
+# Clustered-index key candidate for a heap temp CI: not computed / sparse / column_set,
+# base type usable as a key, and within the 900-byte clustered key limit.
+function Test-ClusteredKeyLegal {
+    param($Col)
+    if ($null -eq $Col) { return $false }
+    if ([bool]$Col.IsComputed) { return $false }
+    if ($Col.PSObject.Properties['IsSparse'] -and [bool]$Col.IsSparse) { return $false }
+    if ($Col.PSObject.Properties['IsColumnSet'] -and [bool]$Col.IsColumnSet) { return $false }
+    if ($Col.PSObject.Properties['IsAssemblyType'] -and [bool]$Col.IsAssemblyType) { return $false }
+    $tn = Get-BaseTypeName $Col
+    if ($lobUnsafeTypes -contains $tn) { return $false }
+    if ($tn -in @('varchar','nvarchar','varbinary') -and [int]$Col.MaxLength -eq -1) { return $false }
+    $bytes = Get-IndexKeyBytes $Col
+    if ($bytes -le 0 -or $bytes -gt 900) { return $false }
+    return $true
+}
+
+function Test-FixedWidthType {
+    param($Col)
+    $tn = Get-BaseTypeName $Col
+    return ($fixedWidthTypes -contains $tn)
+}
+
+function Get-IndexKeyBytes {
+    param($Col)
+    $tn = Get-BaseTypeName $Col
+    $maxLen = [int]$Col.MaxLength
+    $prec   = 0
+    $scale  = 0
+    if ($Col.PSObject.Properties['Precision']) { $prec  = [int]$Col.Precision }
+    if ($Col.PSObject.Properties['Scale'])     { $scale = [int]$Col.Scale }
+    switch ($tn) {
+        'bit'              { return 1 }
+        'tinyint'          { return 1 }
+        'smallint'         { return 2 }
+        'int'              { return 4 }
+        'bigint'           { return 8 }
+        'smallmoney'       { return 4 }
+        'money'            { return 8 }
+        'smalldatetime'    { return 4 }
+        'datetime'         { return 8 }
+        'date'             { return 3 }
+        'real'             { return 4 }
+        'float'            { if ($prec -gt 0 -and $prec -le 24) { return 4 } else { return 8 } }
+        'uniqueidentifier' { return 16 }
+        'decimal'          {
+            if ($prec -le 9)  { return 5 }
+            if ($prec -le 19) { return 9 }
+            if ($prec -le 28) { return 13 }
+            return 17
+        }
+        'numeric'          {
+            if ($prec -le 9)  { return 5 }
+            if ($prec -le 19) { return 9 }
+            if ($prec -le 28) { return 13 }
+            return 17
+        }
+        'time'             {
+            if ($scale -le 2) { return 3 }
+            if ($scale -le 4) { return 4 }
+            return 5
+        }
+        'datetime2'        {
+            if ($scale -le 2) { return 6 }
+            if ($scale -le 4) { return 7 }
+            return 8
+        }
+        'datetimeoffset'   {
+            if ($scale -le 2) { return 8 }
+            if ($scale -le 4) { return 9 }
+            return 10
+        }
+        'char'             { return $maxLen }
+        'nchar'            { return $maxLen }
+        'binary'           { return $maxLen }
+        'varchar'          { if ($maxLen -lt 0) { return 901 } else { return $maxLen } }
+        'nvarchar'         { if ($maxLen -lt 0) { return 901 } else { return $maxLen } }
+        'varbinary'        { if ($maxLen -lt 0) { return 901 } else { return $maxLen } }
+        default            { return 901 }
+    }
+}
+
+# Prefer the narrowest fixed-width legal column; fall back to the narrowest variable-width
+# column that still fits the 900-byte clustered key limit.
+function Select-HeapKeyColumn {
+    param([int]$ObjectId, [switch]$RequirePartitionLegal)
+    if (-not $colsByObject.ContainsKey($ObjectId)) { return $null }
+    $cands = @($colsByObject[$ObjectId] | Where-Object {
+        (Test-ClusteredKeyLegal $_) -and
+        (-not $RequirePartitionLegal -or (Test-PartitionLegal $_))
+    })
+    if ($cands.Count -eq 0) { return $null }
+    return ($cands | Sort-Object `
+        @{ Expression = { if (Test-FixedWidthType $_) { 0 } else { 1 } } },
+        @{ Expression = { Get-IndexKeyBytes $_ } },
+        @{ Expression = { [int]$_.ColumnId } } |
+        Select-Object -First 1)
+}
+
+function Get-IndexMeta {
+    param([int]$ObjectId, [int]$IndexId)
+    if (-not $idxByObject.ContainsKey($ObjectId)) { return $null }
+    return ($idxByObject[$ObjectId] | Where-Object { [int]$_.IndexId -eq $IndexId } | Select-Object -First 1)
+}
+
+function Get-KeyColumnList {
+    param($ObjectId, $IndexId)
+    $key = "$ObjectId`:$IndexId"
+    if (-not $colsByIndex.ContainsKey($key)) { return $null }
+    $keyCols = $colsByIndex[$key] | Where-Object { -not [bool]$_.IsIncluded -and [int]$_.KeyOrdinal -gt 0 } |
+               Sort-Object { [int]$_.KeyOrdinal }
+    ($keyCols | ForEach-Object {
+        (Quote-Name $_.ColumnName) + ($(if ([bool]$_.IsDescending) { ' DESC' } else { ' ASC' }))
+    }) -join ', '
+}
+
+function Get-IncludeColumnList {
+    param($ObjectId, $IndexId)
+    $key = "$ObjectId`:$IndexId"
+    if (-not $colsByIndex.ContainsKey($key)) { return $null }
+    $inc = $colsByIndex[$key] | Where-Object { [bool]$_.IsIncluded } | Sort-Object { [int]$_.KeyOrdinal }, { [string]$_.ColumnName }
+    if (-not $inc) { return $null }
+    ($inc | ForEach-Object { Quote-Name $_.ColumnName }) -join ', '
+}
+
+function Get-FirstKeyColumnName {
+    param($ObjectId, $IndexId)
+    $key = "$ObjectId`:$IndexId"
+    $first = $colsByIndex[$key] | Where-Object { -not [bool]$_.IsIncluded -and [int]$_.KeyOrdinal -eq 1 } | Select-Object -First 1
+    if ($first) { [string]$first.ColumnName } else { $null }
+}
+
+# All participating columns of a (nonclustered) columnstore index, ordered by column_id.
+# Columnstore columns have no key order, so every row is taken regardless of key_ordinal.
+function Get-ColumnstoreColumnList {
+    param($ObjectId, $IndexId)
+    $key = "$ObjectId`:$IndexId"
+    if (-not $colsByIndex.ContainsKey($key)) { return $null }
+    $cols = $colsByIndex[$key] | Sort-Object { [int]$_.ColumnId }
+    if (-not $cols) { return $null }
+    ($cols | ForEach-Object { Quote-Name $_.ColumnName }) -join ', '
+}
+
+function Test-IncludeHasLob {
+    param($ObjectId, $IndexId)
+    $key = "$ObjectId`:$IndexId"
+    if (-not $colsByIndex.ContainsKey($key)) { return $false }
+    $incNames = $colsByIndex[$key] | Where-Object { [bool]$_.IsIncluded } | ForEach-Object { [string]$_.ColumnName }
+    if (-not $incNames) { return $false }
+    if (-not $colsByObject.ContainsKey([int]$ObjectId)) { return $false }
+    $objCols = $colsByObject[[int]$ObjectId]
+    foreach ($n in $incNames) {
+        $c = $objCols | Where-Object { [string]$_.ColumnName -eq $n } | Select-Object -First 1
+        if ($c) {
+            $tn = Get-BaseTypeName $c
+            if ($tn -in @('text','ntext','image','xml','geography','geometry')) { return $true }
+            if ($tn -in @('varchar','nvarchar','varbinary') -and [int]$c.MaxLength -eq -1) { return $true }
+        }
+    }
+    return $false
+}
+
+# EngineEdition values that support ONLINE index operations:
+# 3 = Enterprise / Developer / Evaluation, 5 = Azure SQL Database, 8 = Managed Instance.
+function Test-OnlineIndexSupported {
+    param([int]$EngineEdition)
+    return ($EngineEdition -in @(3, 5, 8))
+}
+
+# sys.databases.group_database_id is NULL for a standalone database, even when the
+# instance has Always On enabled. Only a non-empty GUID means the database is in an AG.
+function Test-AvailabilityGroupDatabase {
+    param($GroupDatabaseId)
+    if ($null -eq $GroupDatabaseId) { return $false }
+    if ($GroupDatabaseId -is [DBNull]) { return $false }
+    $text = [string]$GroupDatabaseId
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    if ($text -eq [guid]::Empty.ToString()) { return $false }
+    return $true
+}
+
+function Test-CommentOnlyBatch {
+    param([string]$Sql)
+    if ([string]::IsNullOrWhiteSpace($Sql)) { return $true }
+    return ($Sql -match '^\s*--')
+}
+
+function Get-EscapedSqlName {
+    param([string]$Name)
+    if ($null -eq $Name) { return '' }
+    return ($Name -replace "'", "''")
+}
+
+# DROP batches are separate from CREATE batches so SQL Server never compiles a DROP and
+# CREATE of the same partition object in one batch. DROP SCHEME is guarded: if an index is
+# still bound to the temp scheme (a previous LOB move failed mid-sequence), the batch
+# raises a clear error instead of the engine's "currently in use" message.
+function Get-PartitionSetupSql {
+    param(
+        [string]$PartitionFunction,
+        [string]$PartitionScheme,
+        [string]$TypeSpec,
+        [string]$Literal
+    )
+    $qPartitionFunction = Quote-Name $PartitionFunction
+    $qPartitionScheme   = Quote-Name $PartitionScheme
+    $schemeEsc = Get-EscapedSqlName $PartitionScheme
+    $funcEsc   = Get-EscapedSqlName $PartitionFunction
+    $dropScheme = @"
+IF EXISTS (
+    SELECT 1
+    FROM sys.indexes i
+    INNER JOIN sys.partition_schemes ps ON ps.data_space_id = i.data_space_id
+    WHERE ps.name = N'$schemeEsc'
+)
+BEGIN
+    DECLARE @stuckMsg nvarchar(500) = N'Cannot drop partition scheme $schemeEsc because an index is still bound to it. Recreate that index ON the target filegroup (DROP_EXISTING), then DROP PARTITION SCHEME / FUNCTION. See LOB recovery guidance in the generated script header and README.';
+    RAISERROR(@stuckMsg, 16, 1);
+END
+ELSE IF EXISTS (SELECT 1 FROM sys.partition_schemes WHERE name = N'$schemeEsc')
+    DROP PARTITION SCHEME $qPartitionScheme;
+"@
+    $dropFunction = "IF EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = N'$funcEsc') DROP PARTITION FUNCTION $qPartitionFunction;"
+    $createFunction = "CREATE PARTITION FUNCTION $qPartitionFunction ($TypeSpec) AS RANGE RIGHT FOR VALUES ($Literal);"
+    $createScheme = "CREATE PARTITION SCHEME   $qPartitionScheme AS PARTITION $qPartitionFunction ALL TO ($tgtFG);"
+    return @($dropScheme, $dropFunction, $createFunction, $createScheme)
+}
+
+function Get-PartitionTeardownSql {
+    param(
+        [string]$PartitionFunction,
+        [string]$PartitionScheme
+    )
+    $qPartitionFunction = Quote-Name $PartitionFunction
+    $qPartitionScheme   = Quote-Name $PartitionScheme
+    $schemeEsc = Get-EscapedSqlName $PartitionScheme
+    $funcEsc   = Get-EscapedSqlName $PartitionFunction
+    $dropScheme = @"
+IF EXISTS (
+    SELECT 1
+    FROM sys.indexes i
+    INNER JOIN sys.partition_schemes ps ON ps.data_space_id = i.data_space_id
+    WHERE ps.name = N'$schemeEsc'
+)
+BEGIN
+    DECLARE @stuckMsg nvarchar(500) = N'Cannot drop partition scheme $schemeEsc because an index is still bound to it. Recreate that index ON the target filegroup (DROP_EXISTING), then DROP PARTITION SCHEME / FUNCTION. See LOB recovery guidance in the generated script header and README.';
+    RAISERROR(@stuckMsg, 16, 1);
+END
+ELSE IF EXISTS (SELECT 1 FROM sys.partition_schemes WHERE name = N'$schemeEsc')
+    DROP PARTITION SCHEME $qPartitionScheme;
+"@
+    $dropFunction = "IF EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = N'$funcEsc') DROP PARTITION FUNCTION $qPartitionFunction;"
+    return @($dropScheme, $dropFunction)
+}
+
+function Get-LobRecoverySql {
+    param(
+        [string]$SchemaName,
+        [string]$TableName,
+        [string]$IndexName,
+        [string]$PartitionScheme,
+        [string]$PartitionFunction,
+        [string]$TargetFileGroupName,
+        [switch]$HeapTempIndex
+    )
+    $qFull = (Quote-Name $SchemaName) + '.' + (Quote-Name $TableName)
+    $qIx   = Quote-Name $IndexName
+    $qPs   = Quote-Name $PartitionScheme
+    $qPf   = Quote-Name $PartitionFunction
+    $qFg   = Quote-Name $TargetFileGroupName
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("-- Recovery for leftover partition scheme $PartitionScheme on $SchemaName.$TableName")
+    if ($HeapTempIndex) {
+        $lines.Add("-- 1. De-partition the temporary clustered index onto the target filegroup:")
+        $lines.Add("CREATE CLUSTERED INDEX $qIx ON $qFull (<key column>) WITH (DROP_EXISTING = ON, SORT_IN_TEMPDB = ON) ON $qFg;")
+        $lines.Add("GO")
+        $lines.Add("-- 2. Drop the temporary clustered index and move the heap onto the target filegroup:")
+        $lines.Add("DROP INDEX $qIx ON $qFull WITH (MOVE TO $qFg);")
+        $lines.Add("GO")
+    }
+    else {
+        $lines.Add("-- 1. Recreate the clustered index onto the target filegroup (de-partition):")
+        $lines.Add("CREATE CLUSTERED INDEX $qIx ON $qFull (<key columns>) WITH (DROP_EXISTING = ON, SORT_IN_TEMPDB = ON) ON $qFg;")
+        $lines.Add("GO")
+    }
+    $lines.Add("-- Then drop the leftover partition scheme and function (separate batches):")
+    $lines.Add("DROP PARTITION SCHEME $qPs;")
+    $lines.Add("GO")
+    $lines.Add("DROP PARTITION FUNCTION $qPf;")
+    $lines.Add("GO")
+    return ($lines -join "`n")
+}
+
+
+# --------------------------------------------------------------------------------------------
+# FunctionsOnly: Pester (and other harnesses) can dot-source this script with -FunctionsOnly
+# to import the pure helpers without connecting to SQL Server.
+# --------------------------------------------------------------------------------------------
+if ([string]::IsNullOrWhiteSpace($TargetFileGroup)) { $TargetFileGroup = 'TARGET' }
+$tgtFG = Quote-Name $TargetFileGroup
+if (-not (Get-Variable -Name colsByObject -Scope Script -ErrorAction SilentlyContinue)) { $colsByObject = @{} }
+if (-not (Get-Variable -Name idxByObject  -Scope Script -ErrorAction SilentlyContinue)) { $idxByObject  = @{} }
+if (-not (Get-Variable -Name colsByIndex  -Scope Script -ErrorAction SilentlyContinue)) { $colsByIndex  = @{} }
+if (-not (Get-Variable -Name sizeByObject -Scope Script -ErrorAction SilentlyContinue)) { $sizeByObject = @{} }
+
+if ($FunctionsOnly) { return }
+
 # --------------------------------------------------------------------------------------------
 # Pre-flight: ensure the target filegroup exists and has a data file (create if missing).
 # Any creation DDL is collected in $prepBatches and runs first (in the script and on -Execute).
 # --------------------------------------------------------------------------------------------
 $tgtFG       = Quote-Name $TargetFileGroup
 $prepBatches = [System.Collections.Generic.List[string]]::new()
+$preflightWarnings = [System.Collections.Generic.List[string]]::new()
+
+Write-ShrinkLog -Message ("Start shrinkDbObjects: instance={0} database={1} targetFG={2} execute={3} reportOnly={4} online={5} compression={6}" -f `
+    $SqlInstance, $Database, $TargetFileGroup, [bool]$Execute, [bool]$ReportOnly, [bool]$Online, $Compression)
+
+# Edition check: never emit ONLINE = ON against an instance that cannot run it.
+$editionSql = @"
+SELECT CAST(SERVERPROPERTY('EngineEdition') AS int) AS EngineEdition,
+       CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) AS Edition,
+       CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)) AS ProductVersion,
+       CAST(SERVERPROPERTY('IsHadrEnabled') AS int) AS IsHadrEnabled;
+"@
+$editionRows = @(ConvertTo-Rows (Invoke-Query -Sql $editionSql))
+if ($editionRows.Count -eq 0) { throw "Could not read SERVERPROPERTY edition information from [$SqlInstance]." }
+$engineEdition = [int]$editionRows[0].EngineEdition
+$editionName   = [string]$editionRows[0].Edition
+$productVersion = [string]$editionRows[0].ProductVersion
+$isHadrEnabled = $false
+if ($editionRows[0].PSObject.Properties['IsHadrEnabled'] -and $null -ne $editionRows[0].IsHadrEnabled -and $editionRows[0].IsHadrEnabled -isnot [DBNull]) {
+    $isHadrEnabled = ([int]$editionRows[0].IsHadrEnabled -eq 1)
+}
+Write-ShrinkLog -Message ("Edition: {0} (EngineEdition={1}, ProductVersion={2})" -f $editionName, $engineEdition, $productVersion)
+
+if ($Online -and -not (Test-OnlineIndexSupported -EngineEdition $engineEdition)) {
+    throw ("-Online was requested but this instance does not support online index operations. Edition='$editionName', EngineEdition=$engineEdition, ProductVersion=$productVersion. Re-run without -Online (offline rebuilds), or use Enterprise / Developer / Evaluation / Azure SQL Database / Azure SQL Managed Instance.")
+}
 
 Write-Verbose "Checking target filegroup [$TargetFileGroup] in [$Database] on [$SqlInstance]..."
 $fgCheckSql = @"
@@ -688,6 +1103,67 @@ WHERE v.is_ms_shipped = 0;
 "@
 $specialIdx = @(ConvertTo-Rows (Invoke-Query -Sql $specialSql))
 
+# Replication / CDC / Change Tracking per table (warnings, and skips where a move is unsafe).
+$featureSql = @"
+SELECT t.object_id AS ObjectId,
+       s.name      AS SchemaName,
+       t.name      AS TableName,
+       t.is_replicated       AS IsReplicated,
+       t.is_merge_published  AS IsMergePublished,
+       t.is_tracked_by_cdc   AS IsTrackedByCdc,
+       CASE WHEN ct.object_id IS NULL THEN 0 ELSE 1 END AS IsChangeTracked
+FROM sys.tables t
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+LEFT JOIN sys.change_tracking_tables ct ON ct.object_id = t.object_id
+WHERE t.is_ms_shipped = 0
+  AND (t.is_replicated = 1 OR t.is_merge_published = 1 OR t.is_tracked_by_cdc = 1 OR ct.object_id IS NOT NULL);
+"@
+$featureRows = @(ConvertTo-Rows (Invoke-Query -Sql $featureSql))
+$featureByObject = @{}
+foreach ($fr in $featureRows) { $featureByObject[[int]$fr.ObjectId] = $fr }
+
+$dbFeatureSql = @"
+SELECT d.is_published        AS IsPublished,
+       d.is_merge_published  AS IsMergePublished,
+       d.is_subscribed       AS IsSubscribed,
+       d.is_cdc_enabled      AS IsCdcEnabled,
+       CASE WHEN ct.database_id IS NULL THEN 0 ELSE 1 END AS IsChangeTracked
+FROM sys.databases d
+LEFT JOIN sys.change_tracking_databases ct ON ct.database_id = d.database_id
+WHERE d.database_id = DB_ID();
+"@
+$dbFeatureRows = @(ConvertTo-Rows (Invoke-Query -Sql $dbFeatureSql))
+
+# Leftover ZZ_MoveFG_* objects from a previous failed LOB / heap move.
+$leftoverSql = @"
+SELECT ps.name AS SchemeName,
+       pf.name AS FunctionName,
+       OBJECT_SCHEMA_NAME(i.object_id) AS SchemaName,
+       OBJECT_NAME(i.object_id)        AS TableName,
+       i.name                          AS IndexName,
+       i.index_id                      AS IndexId,
+       i.type                          AS IndexType
+FROM sys.partition_schemes ps
+JOIN sys.partition_functions pf ON pf.function_id = ps.function_id
+LEFT JOIN sys.indexes i ON i.data_space_id = ps.data_space_id
+WHERE ps.name LIKE N'ZZ_MoveFG_ps_%'
+UNION ALL
+SELECT NULL, pf.name, NULL, NULL, NULL, NULL, NULL
+FROM sys.partition_functions pf
+WHERE pf.name LIKE N'ZZ_MoveFG_pf_%'
+  AND NOT EXISTS (SELECT 1 FROM sys.partition_schemes ps WHERE ps.function_id = pf.function_id);
+"@
+$leftoverRows = @(ConvertTo-Rows (Invoke-Query -Sql $leftoverSql))
+
+$leftoverHeapSql = @"
+SELECT s.name AS SchemaName, t.name AS TableName, i.name AS IndexName, t.object_id AS ObjectId
+FROM sys.indexes i
+JOIN sys.tables t ON t.object_id = i.object_id AND t.is_ms_shipped = 0
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+WHERE i.name LIKE N'ZZ_MoveFG_CI_%';
+"@
+$leftoverHeaps = @(ConvertTo-Rows (Invoke-Query -Sql $leftoverHeapSql))
+
 function Get-Size {
     param([int]$ObjectId, [string]$Which)
     if ($sizeByObject.ContainsKey($ObjectId)) { return [decimal]$sizeByObject[$ObjectId].$Which }
@@ -759,211 +1235,233 @@ foreach ($r in $indexes) {
     $idxByObject[[int]$r.ObjectId].Add($r)
 }
 
-$lobUnsafeTypes = @('text', 'ntext', 'image', 'xml', 'timestamp', 'rowversion',
-                    'geography', 'geometry', 'hierarchyid', 'sql_variant')
-
-$fixedWidthTypes = @('bit', 'tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric',
-                     'money', 'smallmoney', 'float', 'real', 'date', 'time', 'datetime',
-                     'datetime2', 'smalldatetime', 'datetimeoffset', 'uniqueidentifier',
-                     'char', 'nchar', 'binary', 'timestamp', 'rowversion')
-
-function Test-PartitionLegal {
-    param($Col)
-    if ($null -eq $Col) { return $false }
-    if ([bool]$Col.IsComputed) { return $false }
-    # Alias and CLR types cannot be partitioning columns (CREATE PARTITION FUNCTION).
-    if (Test-AliasOrClrType $Col) { return $false }
-    $tn = Get-BaseTypeName $Col
-    if ($lobUnsafeTypes -contains $tn) { return $false }
-    if ($tn -in @('varchar','nvarchar','varbinary') -and [int]$Col.MaxLength -eq -1) { return $false }
-    return $true
-}
-
-# Clustered-index key candidate for a heap temp CI: not computed / sparse / column_set,
-# base type usable as a key, and within the 900-byte clustered key limit.
-function Test-ClusteredKeyLegal {
-    param($Col)
-    if ($null -eq $Col) { return $false }
-    if ([bool]$Col.IsComputed) { return $false }
-    if ($Col.PSObject.Properties['IsSparse'] -and [bool]$Col.IsSparse) { return $false }
-    if ($Col.PSObject.Properties['IsColumnSet'] -and [bool]$Col.IsColumnSet) { return $false }
-    if ($Col.PSObject.Properties['IsAssemblyType'] -and [bool]$Col.IsAssemblyType) { return $false }
-    $tn = Get-BaseTypeName $Col
-    if ($lobUnsafeTypes -contains $tn) { return $false }
-    if ($tn -in @('varchar','nvarchar','varbinary') -and [int]$Col.MaxLength -eq -1) { return $false }
-    $bytes = Get-IndexKeyBytes $Col
-    if ($bytes -le 0 -or $bytes -gt 900) { return $false }
-    return $true
-}
-
-function Test-FixedWidthType {
-    param($Col)
-    $tn = Get-BaseTypeName $Col
-    return ($fixedWidthTypes -contains $tn)
-}
-
-function Get-IndexKeyBytes {
-    param($Col)
-    $tn = Get-BaseTypeName $Col
-    $maxLen = [int]$Col.MaxLength
-    $prec   = 0
-    $scale  = 0
-    if ($Col.PSObject.Properties['Precision']) { $prec  = [int]$Col.Precision }
-    if ($Col.PSObject.Properties['Scale'])     { $scale = [int]$Col.Scale }
-    switch ($tn) {
-        'bit'              { return 1 }
-        'tinyint'          { return 1 }
-        'smallint'         { return 2 }
-        'int'              { return 4 }
-        'bigint'           { return 8 }
-        'smallmoney'       { return 4 }
-        'money'            { return 8 }
-        'smalldatetime'    { return 4 }
-        'datetime'         { return 8 }
-        'date'             { return 3 }
-        'real'             { return 4 }
-        'float'            { if ($prec -gt 0 -and $prec -le 24) { return 4 } else { return 8 } }
-        'uniqueidentifier' { return 16 }
-        'decimal'          {
-            if ($prec -le 9)  { return 5 }
-            if ($prec -le 19) { return 9 }
-            if ($prec -le 28) { return 13 }
-            return 17
-        }
-        'numeric'          {
-            if ($prec -le 9)  { return 5 }
-            if ($prec -le 19) { return 9 }
-            if ($prec -le 28) { return 13 }
-            return 17
-        }
-        'time'             {
-            if ($scale -le 2) { return 3 }
-            if ($scale -le 4) { return 4 }
-            return 5
-        }
-        'datetime2'        {
-            if ($scale -le 2) { return 6 }
-            if ($scale -le 4) { return 7 }
-            return 8
-        }
-        'datetimeoffset'   {
-            if ($scale -le 2) { return 8 }
-            if ($scale -le 4) { return 9 }
-            return 10
-        }
-        'char'             { return $maxLen }
-        'nchar'            { return $maxLen }
-        'binary'           { return $maxLen }
-        'varchar'          { if ($maxLen -lt 0) { return 901 } else { return $maxLen } }
-        'nvarchar'         { if ($maxLen -lt 0) { return 901 } else { return $maxLen } }
-        'varbinary'        { if ($maxLen -lt 0) { return 901 } else { return $maxLen } }
-        default            { return 901 }
+# --------------------------------------------------------------------------------------------
+# Pre-flight warnings: AG, replication/CDC/CT, leftover LOB objects, free-space headroom.
+# These run after sizing so the largest in-scope object is known. They warn rather than
+# abort, except leftover schemes that still have a dependent index (those fail later if
+# a DROP is attempted; recovery SQL is printed here so the operator is never stranded).
+# --------------------------------------------------------------------------------------------
+if ($dbFeatureRows.Count -gt 0) {
+    $dbf = $dbFeatureRows[0]
+    if ([bool]$dbf.IsPublished -or [bool]$dbf.IsMergePublished -or [bool]$dbf.IsSubscribed) {
+        $msg = "Database [$Database] participates in replication (published=$([bool]$dbf.IsPublished), merge=$([bool]$dbf.IsMergePublished), subscribed=$([bool]$dbf.IsSubscribed)). Index rebuilds on published tables can interfere with replication; replicated heaps and LOB partition-scheme moves are skipped."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
+    }
+    if ([bool]$dbf.IsCdcEnabled) {
+        $msg = "Database [$Database] has Change Data Capture enabled. Index rebuilds on CDC-tracked tables generate extra log and CDC capture volume."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
+    }
+    if ([int]$dbf.IsChangeTracked -eq 1) {
+        $msg = "Database [$Database] has Change Tracking enabled. Large index rebuilds increase log generation while change tracking is on."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
     }
 }
 
-# Prefer the narrowest fixed-width legal column; fall back to the narrowest variable-width
-# column that still fits the 900-byte clustered key limit.
-function Select-HeapKeyColumn {
-    param([int]$ObjectId, [switch]$RequirePartitionLegal)
-    if (-not $colsByObject.ContainsKey($ObjectId)) { return $null }
-    $cands = @($colsByObject[$ObjectId] | Where-Object {
-        (Test-ClusteredKeyLegal $_) -and
-        (-not $RequirePartitionLegal -or (Test-PartitionLegal $_))
-    })
-    if ($cands.Count -eq 0) { return $null }
-    return ($cands | Sort-Object `
-        @{ Expression = { if (Test-FixedWidthType $_) { 0 } else { 1 } } },
-        @{ Expression = { Get-IndexKeyBytes $_ } },
-        @{ Expression = { [int]$_.ColumnId } } |
-        Select-Object -First 1)
-}
-
-function Get-IndexMeta {
-    param([int]$ObjectId, [int]$IndexId)
-    if (-not $idxByObject.ContainsKey($ObjectId)) { return $null }
-    return ($idxByObject[$ObjectId] | Where-Object { [int]$_.IndexId -eq $IndexId } | Select-Object -First 1)
-}
-
-function Get-KeyColumnList {
-    param($ObjectId, $IndexId)
-    $key = "$ObjectId`:$IndexId"
-    if (-not $colsByIndex.ContainsKey($key)) { return $null }
-    $keyCols = $colsByIndex[$key] | Where-Object { -not [bool]$_.IsIncluded -and [int]$_.KeyOrdinal -gt 0 } |
-               Sort-Object { [int]$_.KeyOrdinal }
-    ($keyCols | ForEach-Object {
-        (Quote-Name $_.ColumnName) + ($(if ([bool]$_.IsDescending) { ' DESC' } else { ' ASC' }))
-    }) -join ', '
-}
-
-function Get-IncludeColumnList {
-    param($ObjectId, $IndexId)
-    $key = "$ObjectId`:$IndexId"
-    if (-not $colsByIndex.ContainsKey($key)) { return $null }
-    $inc = $colsByIndex[$key] | Where-Object { [bool]$_.IsIncluded } | Sort-Object { [int]$_.KeyOrdinal }, { [string]$_.ColumnName }
-    if (-not $inc) { return $null }
-    ($inc | ForEach-Object { Quote-Name $_.ColumnName }) -join ', '
-}
-
-function Get-FirstKeyColumnName {
-    param($ObjectId, $IndexId)
-    $key = "$ObjectId`:$IndexId"
-    $first = $colsByIndex[$key] | Where-Object { -not [bool]$_.IsIncluded -and [int]$_.KeyOrdinal -eq 1 } | Select-Object -First 1
-    if ($first) { [string]$first.ColumnName } else { $null }
-}
-
-# All participating columns of a (nonclustered) columnstore index, ordered by column_id.
-# Columnstore columns have no key order, so every row is taken regardless of key_ordinal.
-function Get-ColumnstoreColumnList {
-    param($ObjectId, $IndexId)
-    $key = "$ObjectId`:$IndexId"
-    if (-not $colsByIndex.ContainsKey($key)) { return $null }
-    $cols = $colsByIndex[$key] | Sort-Object { [int]$_.ColumnId }
-    if (-not $cols) { return $null }
-    ($cols | ForEach-Object { Quote-Name $_.ColumnName }) -join ', '
-}
-
-function Test-IncludeHasLob {
-    param($ObjectId, $IndexId)
-    $key = "$ObjectId`:$IndexId"
-    if (-not $colsByIndex.ContainsKey($key)) { return $false }
-    $incNames = $colsByIndex[$key] | Where-Object { [bool]$_.IsIncluded } | ForEach-Object { [string]$_.ColumnName }
-    if (-not $incNames) { return $false }
-    if (-not $colsByObject.ContainsKey([int]$ObjectId)) { return $false }
-    $objCols = $colsByObject[[int]$ObjectId]
-    foreach ($n in $incNames) {
-        $c = $objCols | Where-Object { [string]$_.ColumnName -eq $n } | Select-Object -First 1
-        if ($c) {
-            $tn = Get-BaseTypeName $c
-            if ($tn -in @('text','ntext','image','xml','geography','geometry')) { return $true }
-            if ($tn -in @('varchar','nvarchar','varbinary') -and [int]$c.MaxLength -eq -1) { return $true }
-        }
+foreach ($fr in $featureRows) {
+    if (-not (Test-ObjectInScope -SchemaName ([string]$fr.SchemaName) -ObjectName ([string]$fr.TableName))) { continue }
+    $ffull = "$($fr.SchemaName).$($fr.TableName)"
+    if ([bool]$fr.IsReplicated -or [bool]$fr.IsMergePublished) {
+        $msg = "$ffull : table is replicated (transactional=$([bool]$fr.IsReplicated), merge=$([bool]$fr.IsMergePublished)). Heap moves and LOB partition-scheme moves are skipped; clustered/nonclustered DROP_EXISTING rebuilds proceed with this warning."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
     }
-    return $false
+    if ([bool]$fr.IsTrackedByCdc) {
+        $msg = "$ffull : table is tracked by CDC. Rebuilds will write extra CDC change rows and log."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
+    }
+    if ([int]$fr.IsChangeTracked -eq 1) {
+        $msg = "$ffull : table has Change Tracking enabled."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
+    }
 }
 
-function Get-PartitionSetupSql {
-    param(
-        [string]$PartitionFunction,
-        [string]$PartitionScheme,
-        [string]$TypeSpec,
-        [string]$Literal
-    )
-    $qPartitionFunction = Quote-Name $PartitionFunction
-    $qPartitionScheme   = Quote-Name $PartitionScheme
-    @"
-IF EXISTS (SELECT 1 FROM sys.partition_schemes   WHERE name = N'$PartitionScheme') DROP PARTITION SCHEME $qPartitionScheme;
-IF EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = N'$PartitionFunction') DROP PARTITION FUNCTION $qPartitionFunction;
-CREATE PARTITION FUNCTION $qPartitionFunction ($TypeSpec) AS RANGE RIGHT FOR VALUES ($Literal);
-CREATE PARTITION SCHEME   $qPartitionScheme AS PARTITION $qPartitionFunction ALL TO ($tgtFG);
+if ($isHadrEnabled) {
+    try {
+        # Standalone databases on an AG-enabled instance have NULL group_database_id and
+        # no rows in sys.dm_hadr_database_replica_states. That is normal, not a warning.
+        $agMemberSql = @"
+SELECT d.group_database_id AS GroupDatabaseId
+FROM sys.databases d
+WHERE d.database_id = DB_ID();
 "@
+        $agMemberRows = @(ConvertTo-Rows (Invoke-Query -Sql $agMemberSql))
+        $groupDatabaseId = $null
+        if ($agMemberRows.Count -gt 0) { $groupDatabaseId = $agMemberRows[0].GroupDatabaseId }
+
+        if (Test-AvailabilityGroupDatabase -GroupDatabaseId $groupDatabaseId) {
+            $agSql = @"
+SELECT ag.name AS AgName,
+       ar.replica_server_name AS ReplicaServer,
+       ar.availability_mode_desc AS AvailabilityMode,
+       drs.synchronization_state_desc AS SyncState,
+       drs.synchronization_health_desc AS SyncHealth,
+       drs.redo_queue_size AS RedoQueueKB,
+       drs.log_send_queue_size AS LogSendQueueKB
+FROM sys.dm_hadr_database_replica_states drs
+JOIN sys.availability_replicas ar ON ar.replica_id = drs.replica_id
+JOIN sys.availability_groups ag ON ag.group_id = drs.group_id
+WHERE drs.database_id = DB_ID();
+"@
+            $agRows = @(ConvertTo-Rows (Invoke-Query -Sql $agSql))
+            if ($agRows.Count -gt 0) {
+                $agName = [string]$agRows[0].AgName
+                $msg = "Database [$Database] is in Always On Availability Group [$agName]. Large index rebuilds increase log send / redo queues; synchronous-commit secondaries can stall behind the redo queue during this maintenance."
+                $preflightWarnings.Add($msg)
+                Write-ShrinkWarning $msg
+                foreach ($ar in $agRows) {
+                    $detail = ("  AG replica {0}: mode={1}, sync={2}, health={3}, log_send_queue={4} KB, redo_queue={5} KB" -f `
+                        $ar.ReplicaServer, $ar.AvailabilityMode, $ar.SyncState, $ar.SyncHealth, $ar.LogSendQueueKB, $ar.RedoQueueKB)
+                    Write-ShrinkLog -Message $detail -Level 'WARN'
+                }
+            }
+            else {
+                $msg = "Database [$Database] belongs to an Availability Group (group_database_id is set) but replica state rows could not be read. Confirm AG health before a large rebuild window."
+                $preflightWarnings.Add($msg)
+                Write-ShrinkWarning $msg
+            }
+        }
+        else {
+            Write-ShrinkLog -Message ("Database [{0}] is not in an Availability Group; skipping AG rebuild warnings." -f $Database)
+        }
+    }
+    catch {
+        $msg = "Always On is enabled on [$SqlInstance] but AG membership / replica state could not be queried ($($_.Exception.Message)). Large rebuilds can still affect log send / redo queues if this database is in an AG."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
+    }
+}
+
+$stuckLeftovers = @($leftoverRows | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.IndexName) })
+if ($stuckLeftovers.Count -gt 0 -or $leftoverHeaps.Count -gt 0 -or $leftoverRows.Count -gt 0) {
+    $msg = "Leftover ZZ_MoveFG_* partition / temp-index objects were found from a previous LOB or heap move. A naive DROP PARTITION SCHEME will fail while an index is still bound to the scheme. Recovery guidance follows."
+    $preflightWarnings.Add($msg)
+    Write-ShrinkWarning $msg
+    foreach ($lr in $stuckLeftovers) {
+        $isHeapTemp = ([string]$lr.IndexName -like 'ZZ_MoveFG_CI_*')
+        $recovery = Get-LobRecoverySql -SchemaName ([string]$lr.SchemaName) -TableName ([string]$lr.TableName) `
+            -IndexName ([string]$lr.IndexName) -PartitionScheme ([string]$lr.SchemeName) `
+            -PartitionFunction ([string]$lr.FunctionName) -TargetFileGroupName $TargetFileGroup `
+            -HeapTempIndex:$isHeapTemp
+        Write-ShrinkWarning ("Stuck index [{0}] on {1}.{2} is still bound to scheme [{3}]." -f $lr.IndexName, $lr.SchemaName, $lr.TableName, $lr.SchemeName)
+        Write-Host $recovery -ForegroundColor Yellow
+        Write-ShrinkLog -Message $recovery -Level 'WARN'
+    }
+    foreach ($lr in @($leftoverRows | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.IndexName) -and -not [string]::IsNullOrWhiteSpace([string]$_.SchemeName) })) {
+        $msg = "Orphan partition scheme [$($lr.SchemeName)] / function [$($lr.FunctionName)] has no dependent index. Drop the scheme, then the function, in separate batches."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
+    }
+    foreach ($lh in $leftoverHeaps) {
+        $msg = "Leftover temporary clustered index [$($lh.IndexName)] exists on $($lh.SchemaName).$($lh.TableName). Drop it WITH (MOVE TO [$TargetFileGroup]) after confirming the table should return to a heap, or DROP_EXISTING it onto [$TargetFileGroup] first if it is still partitioned."
+        $preflightWarnings.Add($msg)
+        Write-ShrinkWarning $msg
+    }
+}
+
+# Free space on the target filegroup versus the largest in-scope object.
+$largestMb = [decimal]0
+$largestName = ''
+foreach ($t in $tables) {
+    if (-not (Test-ObjectInScope -SchemaName ([string]$t.SchemaName) -ObjectName ([string]$t.TableName))) { continue }
+    $mb = Get-Size -ObjectId ([int]$t.ObjectId) -Which 'TotalMB'
+    if ($mb -gt $largestMb) {
+        $largestMb = $mb
+        $largestName = "$($t.SchemaName).$($t.TableName)"
+    }
+}
+
+$fgSpaceSql = @"
+SELECT df.name AS FileName,
+       CAST(df.size * 8.0 / 1024 AS DECIMAL(18,2)) AS SizeMB,
+       CAST(FILEPROPERTY(df.name, 'SpaceUsed') * 8.0 / 1024 AS DECIMAL(18,2)) AS UsedMB,
+       CAST((df.size - FILEPROPERTY(df.name, 'SpaceUsed')) * 8.0 / 1024 AS DECIMAL(18,2)) AS FreeMB,
+       df.growth AS Growth,
+       df.is_percent_growth AS IsPercentGrowth,
+       df.max_size AS MaxSize
+FROM sys.database_files df
+JOIN sys.filegroups fg ON fg.data_space_id = df.data_space_id
+WHERE fg.name = N'$($TargetFileGroup -replace "'","''")' AND df.type = 0;
+"@
+$logSpaceSql = @"
+SELECT CAST(SUM(df.size) * 8.0 / 1024 AS DECIMAL(18,2)) AS LogSizeMB,
+       CAST(SUM(df.size - FILEPROPERTY(df.name, 'SpaceUsed')) * 8.0 / 1024 AS DECIMAL(18,2)) AS LogFreeMB,
+       SUM(CASE WHEN df.growth = 0 THEN 1 ELSE 0 END) AS LogFilesNoGrowth
+FROM sys.database_files df
+WHERE df.type = 1;
+"@
+
+$fgFreeMb = [decimal]0
+$anyAutogrowth = $false
+if ($needFG -or $needFile) {
+    $fgFreeMb = [decimal]$NewFileSizeMB
+    $anyAutogrowth = ($NewFileGrowthMB -gt 0)
+    $msg = "Target filegroup [$TargetFileGroup] will be created or given a new file of ${NewFileSizeMB} MB (growth ${NewFileGrowthMB} MB). Compare that to the largest object (~{0:N0} MB, $largestName)." -f $largestMb
+    Write-ShrinkLog -Message $msg
+}
+else {
+    $fgFiles = @(ConvertTo-Rows (Invoke-Query -Sql $fgSpaceSql))
+    foreach ($f in $fgFiles) {
+        $fgFreeMb += [decimal]$f.FreeMB
+        if ([int]$f.Growth -gt 0) { $anyAutogrowth = $true }
+    }
+}
+
+if ($largestMb -gt 0 -and $fgFreeMb -lt $largestMb) {
+    $growthNote = if ($anyAutogrowth) {
+        "Autogrowth is enabled on at least one target file, but autogrowth during a rebuild can stall the move and fragment the new filegroup."
+    } else {
+        "Autogrowth is OFF on the target filegroup files; the rebuild will fail if the file cannot grow."
+    }
+    $msg = ("Target filegroup [$TargetFileGroup] has {0:N0} MB free, which is below the largest in-scope object {1} ({2:N0} MB). LOB moves briefly double-write. {3}" -f `
+        $fgFreeMb, $largestName, $largestMb, $growthNote)
+    $preflightWarnings.Add($msg)
+    Write-ShrinkWarning $msg
+}
+elseif ($largestMb -gt 0) {
+    Write-ShrinkLog -Message ("Target filegroup [$TargetFileGroup] free space {0:N0} MB; largest object {1} is {2:N0} MB." -f $fgFreeMb, $largestName, $largestMb)
+}
+
+try {
+    $logRows = @(ConvertTo-Rows (Invoke-Query -Sql $logSpaceSql))
+    if ($logRows.Count -gt 0) {
+        $logFree = [decimal]$logRows[0].LogFreeMB
+        $logSize = [decimal]$logRows[0].LogSizeMB
+        $logNoGrowth = [int]$logRows[0].LogFilesNoGrowth
+        $msg = ("Log headroom: {0:N0} MB free of {1:N0} MB. Index rebuilds in FULL recovery are fully logged; keep log backups running. Largest object is {2:N0} MB." -f $logFree, $logSize, $largestMb)
+        Write-ShrinkLog -Message $msg
+        if ($largestMb -gt 0 -and $logFree -lt $largestMb) {
+            $extra = if ($logNoGrowth -gt 0) { " At least one log file has autogrowth disabled." } else { " Log autogrowth is enabled but can still fill the disk." }
+            $warn = $msg + $extra
+            $preflightWarnings.Add($warn)
+            Write-ShrinkWarning $warn
+        }
+    }
+}
+catch {
+    Write-ShrinkWarning "Could not read transaction-log free space: $($_.Exception.Message)"
 }
 
 # --------------------------------------------------------------------------------------------
 # Emit / collect batches
 # --------------------------------------------------------------------------------------------
-$batches   = [System.Collections.Generic.List[string]]::new()
-$skips     = [System.Collections.Generic.List[string]]::new()
-function Add-Batch { param([string]$Sql) $batches.Add($Sql.Trim()) }
+$batches      = [System.Collections.Generic.List[string]]::new()
+$batchObjects = [System.Collections.Generic.List[string]]::new()
+$skips        = [System.Collections.Generic.List[string]]::new()
+$script:CurrentBatchObject = ''
+function Add-Batch {
+    param([string]$Sql)
+    $batches.Add($Sql.Trim())
+    $batchObjects.Add([string]$script:CurrentBatchObject)
+}
+function Add-Batches {
+    param($SqlBatches)
+    foreach ($s in @($SqlBatches)) { Add-Batch -Sql ([string]$s) }
+}
 
 foreach ($t in $tables) {
     $schemaName = [string]$t.SchemaName
@@ -971,9 +1469,17 @@ foreach ($t in $tables) {
     $full       = "$schemaName.$tableName"
     $qFull      = (Quote-Name $schemaName) + '.' + (Quote-Name $tableName)
     $objId      = [int]$t.ObjectId
+    $script:CurrentBatchObject = $full
 
     if ($LogToScreen) {
         Write-Host "Evaluating object: $full ..." -ForegroundColor Cyan
+        Write-ShrinkLog -Message "Evaluating object: $full"
+    }
+
+    $isReplicatedTable = $false
+    if ($featureByObject.ContainsKey($objId)) {
+        $feat = $featureByObject[$objId]
+        $isReplicatedTable = ([bool]$feat.IsReplicated -or [bool]$feat.IsMergePublished)
     }
 
     if (-not (Test-ObjectInScope -SchemaName $schemaName -ObjectName $tableName)) { continue }
@@ -1089,7 +1595,17 @@ foreach ($t in $tables) {
             $literal     = if ($partCol) { Get-BoundaryLiteral $baseType } else { $null }
             $typeSpec    = if ($partCol) { Get-SqlTypeSpec $partCol } else { $null }
 
-            if (-not $partCol -or -not (Test-PartitionLegal $partCol) -or -not $literal -or -not $typeSpec) {
+            if ($isReplicatedTable) {
+                $pathLabel = "Clustered in-row only (LOB left; table is replicated)"
+                $skips.Add("$full : LOB present but the table is replicated - partition-scheme LOB move skipped as unsafe for replication. In-row moved, LOB_DATA left in place.")
+                if (-not $headerAdded) {
+                    Add-Batch "-- ===== $full =====  (heap=$isHeap, lob=$hasLob, cci=$isCCI, compression=$resolved)"
+                    $headerAdded = $true
+                }
+                Add-Batch "CREATE ${unique}CLUSTERED INDEX $qci ON $qFull ($keyList)`n$with`nON $tgtFG;"
+                $emittedTableMove = $true
+            }
+            elseif (-not $partCol -or -not (Test-PartitionLegal $partCol) -or -not $literal -or -not $typeSpec) {
                 $pathLabel = "Clustered in-row only (LOB left; key '$partColName' not partitionable)"
                 $skips.Add("$full : LOB present but the clustered key's leading column ('$partColName') is not partition-legal - in-row moved, LOB_DATA left in place. Recreate the table manually to relocate LOB.")
                 if (-not $headerAdded) {
@@ -1106,10 +1622,10 @@ foreach ($t in $tables) {
                     Add-Batch "-- ===== $full =====  (heap=$isHeap, lob=$hasLob, cci=$isCCI, compression=$resolved)"
                     $headerAdded = $true
                 }
-                Add-Batch (Get-PartitionSetupSql -PartitionFunction $pf -PartitionScheme $ps -TypeSpec $typeSpec -Literal $literal)
+                Add-Batches (Get-PartitionSetupSql -PartitionFunction $pf -PartitionScheme $ps -TypeSpec $typeSpec -Literal $literal)
                 Add-Batch "CREATE ${unique}CLUSTERED INDEX $qci ON $qFull ($keyList)`n$with`nON $qps ($qPartCol);"
                 Add-Batch "CREATE ${unique}CLUSTERED INDEX $qci ON $qFull ($keyList)`n$with`nON $tgtFG;"
-                Add-Batch "DROP PARTITION SCHEME $qps;`nDROP PARTITION FUNCTION $qpf;"
+                Add-Batches (Get-PartitionTeardownSql -PartitionFunction $pf -PartitionScheme $ps)
                 $emittedTableMove = $true
             }
         }
@@ -1119,6 +1635,11 @@ foreach ($t in $tables) {
         $structure = 'Heap'
         $tmp  = "ZZ_MoveFG_CI_$objId"
         $qtmp = Quote-Name $tmp
+        if ($isReplicatedTable) {
+            $skips.Add("$full : heap is replicated - temp clustered-index create/drop is unsafe for replication; heap move skipped.")
+            Add-Report -Schema $schemaName -Table $tableName -Structure 'Heap' -Lob $hasLob -Path 'SKIPPED: replicated heap' -ObjectId $objId
+            continue
+        }
         $requirePart = $hasLob
         $keyCol = Select-HeapKeyColumn -ObjectId $objId -RequirePartitionLegal:$requirePart
         if (-not $keyCol -and $hasLob) {
@@ -1158,14 +1679,14 @@ foreach ($t in $tables) {
                 Add-Batch "-- ===== $full =====  (heap=$isHeap, lob=$hasLob, cci=$isCCI, compression=$resolved)"
                 $headerAdded = $true
             }
-            Add-Batch (Get-PartitionSetupSql -PartitionFunction $pf -PartitionScheme $ps -TypeSpec $typeSpec -Literal $literal)
+            Add-Batches (Get-PartitionSetupSql -PartitionFunction $pf -PartitionScheme $ps -TypeSpec $typeSpec -Literal $literal)
             Add-Batch "CREATE CLUSTERED INDEX $qtmp ON $qFull ($qKeyCol) $(Get-WithOptions -SuppressOnline:$tableHasCs) ON $qps ($qKeyCol);"
             # De-partition onto the plain target FG (LOB already relocated), THEN drop to a heap.
             # Dropping a *partitioned* clustered index WITH (MOVE TO <single FG>) is not reliably
             # allowed, so we de-partition first via DROP_EXISTING.
             Add-Batch "CREATE CLUSTERED INDEX $qtmp ON $qFull ($qKeyCol) $(Get-WithOptions -DropExisting -SuppressOnline:$tableHasCs) ON $tgtFG;"
             Add-Batch "DROP INDEX $qtmp ON $qFull $(Get-DropIndexWithSql -EnableOnline:$onlineEff);"
-            Add-Batch "DROP PARTITION SCHEME $qps;`nDROP PARTITION FUNCTION $qpf;"
+            Add-Batches (Get-PartitionTeardownSql -PartitionFunction $pf -PartitionScheme $ps)
             $emittedTableMove = $true
         }
 
@@ -1332,6 +1853,9 @@ if ($prepBatches.Count -gt 0) {
     $marker.Add("-- ===== Ensure target filegroup [$TargetFileGroup] exists =====")
     $marker.AddRange($prepBatches)
     $batches.InsertRange(0, $marker)
+    $prepObjs = [System.Collections.Generic.List[string]]::new()
+    foreach ($m in $marker) { $prepObjs.Add('(filegroup prep)') }
+    $batchObjects.InsertRange(0, $prepObjs)
 }
 
 $header = @"
@@ -1345,6 +1869,12 @@ $header = @"
    ----------------------------------------------------------------------------
    REVIEW BEFORE RUNNING. Take a backup. Run in a maintenance window. Ensure the
    target filegroup has free space >= your largest object, and watch log growth.
+
+   LOB recovery: if a run fails after an index is rebuilt onto ZZ_MoveFG_ps_<object_id>
+   and before it is de-partitioned onto the target filegroup, do NOT drop the partition
+   scheme while that index is still bound to it. Recreate the index ON [$TargetFileGroup]
+   WITH (DROP_EXISTING = ON), then DROP PARTITION SCHEME and DROP PARTITION FUNCTION in
+   separate batches. Heap leftovers may also leave ZZ_MoveFG_CI_<object_id>.
    ============================================================================ */
 USE $(Quote-Name $Database);
 SET XACT_ABORT ON;
@@ -1356,11 +1886,48 @@ $scriptText = $header + "`n" + (($batches | ForEach-Object { $_ + "`nGO" }) -joi
 if ($OutputScriptPath) {
     $scriptText | Out-File -FilePath $OutputScriptPath -Encoding UTF8
     Write-Host "T-SQL written to: $OutputScriptPath" -ForegroundColor Cyan
+    Write-ShrinkLog -Message "T-SQL written to: $OutputScriptPath"
 }
 
 if ($skips.Count -gt 0) {
     Write-Warning "Skipped / flagged objects ($($skips.Count)):"
-    $skips | ForEach-Object { Write-Warning "  - $_" }
+    $skips | ForEach-Object {
+        Write-Warning "  - $_"
+        Write-ShrinkLog -Message "SKIP: $_" -Level 'WARN'
+    }
+}
+
+function Write-ExecuteSummary {
+    param(
+        [int]$AppliedBatches,
+        [int]$SkippedBatches,
+        [System.Collections.Generic.List[object]]$Failed
+    )
+    Write-Host ""
+    Write-Host "==== Filegroup move execution summary: [$Database] -> [$TargetFileGroup] ====" -ForegroundColor Cyan
+    Write-Host ("  Batches applied       : {0}" -f $AppliedBatches)
+    Write-Host ("  Batches skipped       : {0}" -f $SkippedBatches)
+    Write-Host ("  Batches failed        : {0}" -f $Failed.Count)
+    Write-Host ("  Objects skipped/flagged: {0}" -f $skips.Count)
+    Write-Host ("  Pre-flight warnings   : {0}" -f $preflightWarnings.Count)
+    if ($Failed.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  Failed batches:" -ForegroundColor Yellow
+        foreach ($f in $Failed) {
+            Write-Host ("    - Batch {0} ({1}): {2}" -f $f.Batch, $f.Object, $f.Error)
+        }
+        Write-Host "  If a LOB move failed mid-sequence, see the LOB recovery notes in the script header / README." -ForegroundColor Yellow
+    }
+    if ($skips.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  Skipped / flagged:" -ForegroundColor Yellow
+        $skips | ForEach-Object { Write-Host ("    - {0}" -f $_) }
+    }
+    Write-ShrinkLog -Level 'SUMMARY' -Message ("Execute summary: applied={0} skippedBatches={1} failed={2} skipFlags={3} preflight={4}" -f `
+        $AppliedBatches, $SkippedBatches, $Failed.Count, $skips.Count, $preflightWarnings.Count)
+    foreach ($f in $Failed) {
+        Write-ShrinkLog -Level 'ERROR' -Message ("Failed batch {0} ({1}): {2}" -f $f.Batch, $f.Object, $f.Error)
+    }
 }
 
 # --------------------------------------------------------------------------------------------
@@ -1368,19 +1935,65 @@ if ($skips.Count -gt 0) {
 # --------------------------------------------------------------------------------------------
 if (-not $Execute) {
     Write-Host "`nDry run complete. $($batches.Count) batch(es) generated. Re-run with -Execute to apply." -ForegroundColor Yellow
+    Write-ShrinkLog -Message ("Dry run complete. {0} batch(es) generated." -f $batches.Count)
     if (-not $OutputScriptPath) { return $scriptText }
     return
 }
 
 if ($PSCmdlet.ShouldProcess("$Database on $SqlInstance", "Move objects to filegroup [$TargetFileGroup]")) {
     $n = 0
-    foreach ($b in $batches) {
-        $n++
-        if ($b -match '^\s*--') { continue }   # comment-only marker batch
+    $appliedBatches = 0
+    $skippedBatches = 0
+    $failed = [System.Collections.Generic.List[object]]::new()
+    $failedObjects = @{}
+    $failFastError = $null
+
+    for ($i = 0; $i -lt $batches.Count; $i++) {
+        $n = $i + 1
+        $b = $batches[$i]
+        $objName = ''
+        if ($i -lt $batchObjects.Count) { $objName = [string]$batchObjects[$i] }
+
+        if (Test-CommentOnlyBatch -Sql $b) {   # separator / header comments are not skipped DDL
+            continue
+        }
+
+        if ($ContinueOnError -and $objName -and $failedObjects.ContainsKey($objName)) {
+            $skippedBatches++
+            Write-ShrinkLog -Level 'WARN' -Message ("Skipping remaining batch {0} for failed object {1}" -f $n, $objName)
+            continue
+        }
+
         Write-Progress -Activity "Moving objects to [$TargetFileGroup]" -Status "Batch $n of $($batches.Count)" -PercentComplete (($n / $batches.Count) * 100)
-        try { Invoke-Query -Sql $b -NonQuery }
-        catch { throw "Failed on batch ${n}:`n$b`n`n$($_.Exception.Message)" }
+        try {
+            Invoke-Query -Sql $b -NonQuery
+            $appliedBatches++
+            Write-ShrinkLog -Message ("OK batch {0}/{1} object={2}" -f $n, $batches.Count, $objName)
+        }
+        catch {
+            $err = $_.Exception.Message
+            $failed.Add([pscustomobject]@{ Batch = $n; Object = $objName; Error = $err; Sql = $b })
+            Write-ShrinkLog -Level 'ERROR' -Message ("FAIL batch {0} object={1}: {2}" -f $n, $objName, $err)
+            if ($ContinueOnError) {
+                if ($objName) { $failedObjects[$objName] = $true }
+                Write-ShrinkWarning ("Batch $n ($objName) failed; continuing because -ContinueOnError is set. $err")
+            }
+            else {
+                $failFastError = "Failed on batch ${n}:`n$b`n`n$err"
+                break
+            }
+        }
     }
     Write-Progress -Activity "Moving objects to [$TargetFileGroup]" -Completed
-    Write-Host "Done. Applied $n batch(es)." -ForegroundColor Green
+    Write-ExecuteSummary -AppliedBatches $appliedBatches -SkippedBatches $skippedBatches -Failed $failed
+
+    if ($failFastError) { throw $failFastError }
+    if ($failed.Count -eq 0) {
+        Write-Host "Done. Applied $appliedBatches batch(es)." -ForegroundColor Green
+        Write-ShrinkLog -Message ("Done. Applied {0} batch(es)." -f $appliedBatches)
+    }
+    else {
+        Write-Host "Completed with $($failed.Count) failed batch(es). Review the summary above." -ForegroundColor Yellow
+        Write-ShrinkLog -Level 'WARN' -Message ("Completed with {0} failed batch(es)." -f $failed.Count)
+    }
 }
