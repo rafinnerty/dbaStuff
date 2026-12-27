@@ -348,7 +348,7 @@ Describe 'HTML report generation' {
                     Recent = $recent
                     Baseline = $baseline
                     PlanFlags = (Get-PlanXmlRedFlags -PlanXml $script:SamplePlanXml)
-                    WaitShiftSummary = 'CPU → Buffer IO'
+                    WaitShiftSummary = 'CPU -> Buffer IO'
                     Diagnoses = @(
                         [pscustomobject]@{
                             Type = 'PlanRegression'
@@ -388,11 +388,28 @@ Describe 'HTML report generation' {
 
 Describe 'Script syntax' {
     It 'parses with zero PowerShell syntax errors' {
-        $tokens = $null
-        $errors = $null
-        $path = Join-Path $PSScriptRoot '..\Invoke-QueryStoreAnalyzer.ps1'
-        if (-not (Test-Path $path)) { $path = Join-Path $PSScriptRoot '../Invoke-QueryStoreAnalyzer.ps1' }
-        [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$tokens, [ref]$errors)
-        $errors | Should -BeNullOrEmpty
+        $root = Join-Path $PSScriptRoot '..'
+        $files = @(Get-ChildItem -Path $root -Filter '*.ps1' -Recurse -File)
+        $files.Count | Should -BeGreaterThan 0
+        foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            $errors | Should -BeNullOrEmpty -Because "$($file.FullName) must parse cleanly"
+        }
+    }
+
+    It 'keeps every .ps1 file ASCII-only so Windows PowerShell 5.1 can parse without a BOM' {
+        $root = Join-Path $PSScriptRoot '..'
+        $files = @(Get-ChildItem -Path $root -Filter '*.ps1' -Recurse -File)
+        $files.Count | Should -BeGreaterThan 0
+        foreach ($file in $files) {
+            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            $nonAscii = New-Object System.Collections.Generic.List[int]
+            for ($i = 0; $i -lt $bytes.Length; $i++) {
+                if ($bytes[$i] -gt 127) { [void]$nonAscii.Add($i) }
+            }
+            $nonAscii.Count | Should -Be 0 -Because "$($file.Name) must contain only ASCII bytes (<= 127); first bad offset(s): $($nonAscii -join ',')"
+        }
     }
 }

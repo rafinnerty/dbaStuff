@@ -1752,13 +1752,13 @@ function New-QueryStoreAnalyzerHtml {
         }
         $durClass = ''
         if ($bDur -gt 0 -and $rDur -gt ($bDur * 1.5)) { $durClass = 'delta-bad' }
-        [void]$sb.AppendLine('<div class="metric">Avg duration<b class="' + $durClass + '">' + (ConvertTo-HtmlEncoded ((Format-DurationFromUs $bDur) + ' → ' + (Format-DurationFromUs $rDur))) + '</b>baseline → recent</div>')
-        [void]$sb.AppendLine('<div class="metric">Avg CPU<b>' + (ConvertTo-HtmlEncoded ((Format-DurationFromUs $bCpu) + ' → ' + (Format-DurationFromUs $rCpu))) + '</b>baseline → recent</div>')
-        [void]$sb.AppendLine('<div class="metric">Avg logical reads<b>' + (ConvertTo-HtmlEncoded ((Format-Number $bReads) + ' → ' + (Format-Number $rReads))) + '</b>baseline → recent</div>')
-        [void]$sb.AppendLine('<div class="metric">Executions<b>' + (ConvertTo-HtmlEncoded ((Format-Number $bEx) + ' → ' + (Format-Number $rEx))) + '</b>baseline → recent</div>')
+        [void]$sb.AppendLine('<div class="metric">Avg duration<b class="' + $durClass + '">' + (ConvertTo-HtmlEncoded (Format-DurationFromUs $bDur)) + ' &rarr; ' + (ConvertTo-HtmlEncoded (Format-DurationFromUs $rDur)) + '</b>baseline &rarr; recent</div>')
+        [void]$sb.AppendLine('<div class="metric">Avg CPU<b>' + (ConvertTo-HtmlEncoded (Format-DurationFromUs $bCpu)) + ' &rarr; ' + (ConvertTo-HtmlEncoded (Format-DurationFromUs $rCpu)) + '</b>baseline &rarr; recent</div>')
+        [void]$sb.AppendLine('<div class="metric">Avg logical reads<b>' + (ConvertTo-HtmlEncoded (Format-Number $bReads)) + ' &rarr; ' + (ConvertTo-HtmlEncoded (Format-Number $rReads)) + '</b>baseline &rarr; recent</div>')
+        [void]$sb.AppendLine('<div class="metric">Executions<b>' + (ConvertTo-HtmlEncoded (Format-Number $bEx)) + ' &rarr; ' + (ConvertTo-HtmlEncoded (Format-Number $rEx)) + '</b>baseline &rarr; recent</div>')
         $planText = ''
         if ($base) { $planText += 'baseline plan ' + $base.DominantPlanId }
-        if ($recent) { $planText += ' → recent plan ' + $recent.DominantPlanId }
+        if ($recent) { $planText += ' -> recent plan ' + $recent.DominantPlanId }
         [void]$sb.AppendLine('<div class="metric">Plan IDs<b>' + (ConvertTo-HtmlEncoded $planText) + '</b></div>')
         $waitText = [string]$c.WaitShiftSummary
         if ([string]::IsNullOrWhiteSpace($waitText)) { $waitText = 'n/a' }
@@ -2221,7 +2221,7 @@ WHERE s.session_id = $($chain.LeadSessionId);
         $waitSummary = 'n/a'
         $rd = Get-DominantWaitCategory $rWaits
         $bd = Get-DominantWaitCategory $bWaits
-        if ($rd -or $bd) { $waitSummary = "$bd → $rd" }
+        if ($rd -or $bd) { $waitSummary = "$bd -> $rd" }
 
         $impact = ($recent.AvgDurationUs * [Math]::Max(1, $recent.Executions)) / 1000.0
         $title = "Query $qid"
