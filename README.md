@@ -161,7 +161,7 @@ Requires **dbatools**. `Update-DbaBuildReference` is opt-in (`-UpdateBuildRefere
 
 ## Move Database Objects (`shrinkDbObjects.ps1`)
 
-Shrinks rowstore tables, heaps and indexes in a single database by relocating them onto a target filegroup — **including LOB / BLOB (`TEXTIMAGE` / `LOB_DATA`) data** — while preserving PK / UNIQUE / FK / CHECK / DEFAULT constraints. The classic use case is reclaiming space after the file-level fragmentation a `DBCC SHRINKFILE` leaves behind, by genuinely rewriting allocation units onto a clean filegroup.
+Shrinks rowstore tables, heaps and indexes in a single database by relocating them onto a target filegroup — **including LOB / BLOB (`TEXTIMAGE` / `LOB_DATA`) data** — while preserving PK / UNIQUE / FK / CHECK / DEFAULT constraints. The classic use case is reclaiming space after the file-level fragmentation a `DBCC SHRINKFILE` leaves behind, by genuinely rewriting allocation units onto a clean filegroup. Full usage, pre-flight checks, LOB recovery, and Pester tests are in [`move-database-objects/README.md`](move-database-objects/README.md).
 
 For each object it generates the correct DDL:
 
@@ -196,6 +196,10 @@ For each object it generates the correct DDL:
 .\shrinkDbObjects.ps1 -SqlInstance SQL01 -Database Sales `
     -TargetFileGroup DATA_FG2 -Online -LowPriorityAbortAfterMinutes 5 `
     -LowPriorityAbortAfterWait SELF -Execute
+
+# Long window: log to disk; continue after a failed object
+.\shrinkDbObjects.ps1 -SqlInstance SQL01 -Database Sales `
+    -TargetFileGroup DATA_FG2 -Execute -ContinueOnError -LogPath .\shrink_sales.log
 ```
 
 Optional targeting and operational switches:
@@ -204,8 +208,16 @@ Optional targeting and operational switches:
 - `-OrderBy Name|SizeAsc|SizeDesc` — processing order (`Name` is the default).
 - `-SkipAlreadyOnTarget` — skip objects already on the target filegroup when compression already matches (always true with `-Compression AsIs`).
 - `-LowPriorityAbortAfterMinutes` / `-LowPriorityAbortAfterWait` — `WAIT_AT_LOW_PRIORITY` for `-Online` operations (`NONE`, `SELF`, or `BLOCKERS`).
+- `-LogPath` — timestamped log file for long maintenance windows (screen output is unchanged).
+- `-ContinueOnError` — on `-Execute`, keep going after a failed object (fail-fast is the default). A structured summary is always printed.
+
+Pre-flight checks warn (or fail fast) before DDL is emitted: `-Online` is rejected on editions that cannot run online index rebuilds; target-filegroup free space is compared with the largest object; Always On, replication, CDC, and Change Tracking are detected; leftover `ZZ_MoveFG_*` partition objects from a failed LOB move get recovery T-SQL. Replicated heaps and replicated LOB partition-scheme moves are skipped. LOB `DROP`/`CREATE` partition batches are split, and `datetimeoffset` boundaries use `'20000101 00:00:00 +00:00'`.
 
 Columnstore indexes are relocated only with `-IncludeColumnstore`. Partitioned, XML / spatial / full-text / indexed views / in-memory / FILESTREAM structures, and disabled indexes, are skipped with a warning by design — they need bespoke handling. Prefers **dbatools**, falls back to the **SqlServer** module, then raw `SqlClient`. `-StatementTimeout 0` is unlimited.
+
+```powershell
+Invoke-Pester -Path .\move-database-objects\tests\shrinkDbObjects.Tests.ps1 -Output Detailed
+```
 
 
 ---
