@@ -18,6 +18,7 @@ Two principles run through all of it:
 | [`plan-visualizer`](plan-visualizer) | [`plan_visualizer_v4.html`](plan-visualizer/plan_visualizer_v4.html) | Single-file, offline execution-plan viewer. Drag in a `.sqlplan` or a JSON bundle from the analyzer and get an interactive diagram, operator grid, Est vs Actual comparison, and a tuning-insights panel. See [`plan-visualizer/README.md`](plan-visualizer/README.md). |
 | [`execution-plans`](execution-plans) | `executionPlanReport_v10.ps1` (`Get-SqlPlanInsights`) | Parses ShowPlan XML like an automated tuning consultant — CE mismatches, TempDB spills, SARGability violations, implicit conversions, parameter-sniffing risk — and can augment it with live Query Store / index telemetry. |
 | [`execution-plans`](execution-plans) | `Invoke-SqlPerformanceTriage.ps1` | Live triage: `sp_whoisactive` + Query Store + `Get-SqlPlanInsights` on captured plans. |
+| [`query-store-analyzer`](query-store-analyzer) | `Invoke-QueryStoreAnalyzer.ps1` | Read-only "database is slow" analyzer: live requests and blocking, Query Store health, recent vs baseline regressions, and a self-contained HTML report with copy-paste fixes. No dbatools required. |
 | [`execution-plans`](execution-plans) | `BeastQuery.sql` | Deliberately pathological StackOverflow2013 procedure used to exercise the analyzer. |
 | [`checker`](checker) | `Invoke-SqlEstateAudit.ps1` | Read-only estate auditor: HTML/CSV report, `-InstancesFile`, `-OutputPath`, optional Perfmon and config database. |
 | [`checker`](checker) | `Invoke-SqlEstateChecks_v2.ps1` | **(WIP)** Read-only JSON/console health checks across a list of instances — configuration, backups, integrity, Agent jobs. |
@@ -105,6 +106,18 @@ Get-SqlPlanInsights -Path ".\Execution plan.xml" -CEMismatchRatio 5 -CEMinRows 5
 - Requires the **dbatools** module only when connecting to a database for telemetry/inspection; offline parsing has no dependencies.
 - Missing-index suggestions are merged to prevent bloat; parameter-sniffing test scripts (`OPTION (RECOMPILE)`, `OPTIMIZE FOR`) are generated automatically.
 - **CE severity scoring** is runtime-evidence-only (revised per feedback from Joe Chang): severity is a function of the CE mismatch ratio, CPU-volume weight (`RowsRead`) and a waste multiplier penalising operators that scan many rows but pass few — the optimizer's page-weighted cost estimate is deliberately *not* used.
+
+---
+
+## Query Store Analyzer (`Invoke-QueryStoreAnalyzer.ps1`)
+
+Read-only first response when a database suddenly feels slow. The script scans currently running queries and blocking, checks whether Query Store is healthy, compares a recent window with a baseline, and writes a self-contained HTML report that explains **why** each culprit got worse — plan flip, parameter sniffing, data growth / stale statistics, wait-profile shift, frequency spike, aborted executions, or plan XML red flags — plus copy-paste T-SQL fixes and rollback. It never applies changes.
+
+```powershell
+.\query-store-analyzer\Invoke-QueryStoreAnalyzer.ps1 -SqlInstance sql1 -Database StackOverflow2013 -TrustServerCertificate
+```
+
+Windows or SQL authentication (`-SqlCredential`). No dbatools / SqlServer module. Works on Windows PowerShell 5.1 and PowerShell 7+. If Query Store is `OFF` or `READ_ONLY`, the live / blocking report is still produced. See [`query-store-analyzer/README.md`](query-store-analyzer/README.md).
 
 ---
 
@@ -253,7 +266,7 @@ Each section pairs a short "what you're looking at" with the diagnostic queries 
 ## Requirements
 
 - **PowerShell** 5.1+ (the scripts are Windows PowerShell / PowerShell 7 compatible).
-- **[dbatools](https://dbatools.io/)** — used by the analyzer (when connecting), the estate checker, the move-objects script and the permissions export.
+- **[dbatools](https://dbatools.io/)** — used by the plan analyzer (when connecting), the estate checker, the move-objects script and the permissions export. The Query Store analyzer does **not** need dbatools.
 - **[ImportExcel](https://github.com/dfinke/ImportExcel)** — used by the permissions export.
 - A modern browser for the Plan Visualizer and the Troubleshooting Guide. No other dependencies — each is one self-contained HTML file.
 
