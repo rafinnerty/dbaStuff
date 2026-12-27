@@ -386,3 +386,35 @@ Describe 'Test-OnlineIndexSupported' {
         Test-OnlineIndexSupported -EngineEdition 9 | Should -BeFalse
     }
 }
+
+Describe 'Test-AvailabilityGroupDatabase' {
+    It 'treats a null group_database_id as a standalone database' {
+        Test-AvailabilityGroupDatabase -GroupDatabaseId $null | Should -BeFalse
+    }
+
+    It 'treats DBNull as a standalone database' {
+        Test-AvailabilityGroupDatabase -GroupDatabaseId ([DBNull]::Value) | Should -BeFalse
+    }
+
+    It 'treats an empty GUID as not in an AG' {
+        Test-AvailabilityGroupDatabase -GroupDatabaseId ([guid]::Empty) | Should -BeFalse
+        Test-AvailabilityGroupDatabase -GroupDatabaseId '00000000-0000-0000-0000-000000000000' | Should -BeFalse
+    }
+
+    It 'treats a real group_database_id as AG membership' {
+        Test-AvailabilityGroupDatabase -GroupDatabaseId 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' | Should -BeTrue
+    }
+}
+
+Describe 'Test-CommentOnlyBatch' {
+    It 'detects separator and header comment batches' {
+        Test-CommentOnlyBatch -Sql '-- ===== dbo.Orders =====  (heap=False, lob=False, cci=False, compression=NONE)' | Should -BeTrue
+        Test-CommentOnlyBatch -Sql '-- ===== Ensure target filegroup [DATA_FG2] exists =====' | Should -BeTrue
+        Test-CommentOnlyBatch -Sql "  -- comment with leading space" | Should -BeTrue
+    }
+
+    It 'does not treat real DDL as comment-only' {
+        Test-CommentOnlyBatch -Sql 'CREATE UNIQUE CLUSTERED INDEX [PK_Orders] ON [dbo].[Orders] ([Id] ASC) ON [DATA_FG2];' | Should -BeFalse
+        Test-CommentOnlyBatch -Sql 'ALTER DATABASE [Sales] ADD FILEGROUP [DATA_FG2];' | Should -BeFalse
+    }
+}

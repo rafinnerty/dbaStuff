@@ -709,6 +709,24 @@ function Test-OnlineIndexSupported {
     return ($EngineEdition -in @(3, 5, 8))
 }
 
+# sys.databases.group_database_id is NULL for a standalone database, even when the
+# instance has Always On enabled. Only a non-empty GUID means the database is in an AG.
+function Test-AvailabilityGroupDatabase {
+    param($GroupDatabaseId)
+    if ($null -eq $GroupDatabaseId) { return $false }
+    if ($GroupDatabaseId -is [DBNull]) { return $false }
+    $text = [string]$GroupDatabaseId
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    if ($text -eq [guid]::Empty.ToString()) { return $false }
+    return $true
+}
+
+function Test-CommentOnlyBatch {
+    param([string]$Sql)
+    if ([string]::IsNullOrWhiteSpace($Sql)) { return $true }
+    return ($Sql -match '^\s*--')
+}
+
 function Get-EscapedSqlName {
     param([string]$Name)
     if ($null -eq $Name) { return '' }
@@ -1264,7 +1282,19 @@ foreach ($fr in $featureRows) {
 
 if ($isHadrEnabled) {
     try {
-        $agSql = @"
+        # Standalone databases on an AG-enabled instance have NULL group_database_id and
+        # no rows in sys.dm_hadr_database_replica_states. That is normal, not a warning.
+        $agMemberSql = @"
+SELECT d.group_database_id AS GroupDatabaseId
+FROM sys.databases d
+WHERE d.database_id = DB_ID();
+"@
+        $agMemberRows = @(ConvertTo-Rows (Invoke-Query -Sql $agMemberSql))
+        $groupDatabaseId = $null
+        if ($agMemberRows.Count -gt 0) { $groupDatabaseId = $agMemberRows[0].GroupDatabaseId }
+
+        if (Test-AvailabilityGroupDatabase -GroupDatabaseId $groupDatabaseId) {
+            $agSql = @"
 SELECT ag.name AS AgName,
        ar.replica_server_name AS ReplicaServer,
        ar.availability_mode_desc AS AvailabilityMode,
@@ -1277,26 +1307,30 @@ JOIN sys.availability_replicas ar ON ar.replica_id = drs.replica_id
 JOIN sys.availability_groups ag ON ag.group_id = drs.group_id
 WHERE drs.database_id = DB_ID();
 "@
-        $agRows = @(ConvertTo-Rows (Invoke-Query -Sql $agSql))
-        if ($agRows.Count -gt 0) {
-            $agName = [string]$agRows[0].AgName
-            $msg = "Database [$Database] is in Always On Availability Group [$agName]. Large index rebuilds increase log send / redo queues; synchronous-commit secondaries can stall behind the redo queue during this maintenance."
-            $preflightWarnings.Add($msg)
-            Write-ShrinkWarning $msg
-            foreach ($ar in $agRows) {
-                $detail = ("  AG replica {0}: mode={1}, sync={2}, health={3}, log_send_queue={4} KB, redo_queue={5} KB" -f `
-                    $ar.ReplicaServer, $ar.AvailabilityMode, $ar.SyncState, $ar.SyncHealth, $ar.LogSendQueueKB, $ar.RedoQueueKB)
-                Write-ShrinkLog -Message $detail -Level 'WARN'
+            $agRows = @(ConvertTo-Rows (Invoke-Query -Sql $agSql))
+            if ($agRows.Count -gt 0) {
+                $agName = [string]$agRows[0].AgName
+                $msg = "Database [$Database] is in Always On Availability Group [$agName]. Large index rebuilds increase log send / redo queues; synchronous-commit secondaries can stall behind the redo queue during this maintenance."
+                $preflightWarnings.Add($msg)
+                Write-ShrinkWarning $msg
+                foreach ($ar in $agRows) {
+                    $detail = ("  AG replica {0}: mode={1}, sync={2}, health={3}, log_send_queue={4} KB, redo_queue={5} KB" -f `
+                        $ar.ReplicaServer, $ar.AvailabilityMode, $ar.SyncState, $ar.SyncHealth, $ar.LogSendQueueKB, $ar.RedoQueueKB)
+                    Write-ShrinkLog -Message $detail -Level 'WARN'
+                }
+            }
+            else {
+                $msg = "Database [$Database] belongs to an Availability Group (group_database_id is set) but replica state rows could not be read. Confirm AG health before a large rebuild window."
+                $preflightWarnings.Add($msg)
+                Write-ShrinkWarning $msg
             }
         }
         else {
-            $msg = "Always On is enabled on [$SqlInstance] but database [$Database] did not return replica state rows. Confirm AG membership before a large rebuild window."
-            $preflightWarnings.Add($msg)
-            Write-ShrinkWarning $msg
+            Write-ShrinkLog -Message ("Database [{0}] is not in an Availability Group; skipping AG rebuild warnings." -f $Database)
         }
     }
     catch {
-        $msg = "Always On is enabled on [$SqlInstance] but AG replica state could not be queried ($($_.Exception.Message)). Large rebuilds can still affect log send / redo queues."
+        $msg = "Always On is enabled on [$SqlInstance] but AG membership / replica state could not be queried ($($_.Exception.Message)). Large rebuilds can still affect log send / redo queues if this database is in an AG."
         $preflightWarnings.Add($msg)
         Write-ShrinkWarning $msg
     }
@@ -1865,13 +1899,13 @@ if ($skips.Count -gt 0) {
 
 function Write-ExecuteSummary {
     param(
-        [int]$MovedBatches,
+        [int]$AppliedBatches,
         [int]$SkippedBatches,
         [System.Collections.Generic.List[object]]$Failed
     )
     Write-Host ""
     Write-Host "==== Filegroup move execution summary: [$Database] -> [$TargetFileGroup] ====" -ForegroundColor Cyan
-    Write-Host ("  Batches moved         : {0}" -f $MovedBatches)
+    Write-Host ("  Batches applied       : {0}" -f $AppliedBatches)
     Write-Host ("  Batches skipped       : {0}" -f $SkippedBatches)
     Write-Host ("  Batches failed        : {0}" -f $Failed.Count)
     Write-Host ("  Objects skipped/flagged: {0}" -f $skips.Count)
@@ -1889,8 +1923,8 @@ function Write-ExecuteSummary {
         Write-Host "  Skipped / flagged:" -ForegroundColor Yellow
         $skips | ForEach-Object { Write-Host ("    - {0}" -f $_) }
     }
-    Write-ShrinkLog -Level 'SUMMARY' -Message ("Execute summary: moved={0} skippedBatches={1} failed={2} skipFlags={3} preflight={4}" -f `
-        $MovedBatches, $SkippedBatches, $Failed.Count, $skips.Count, $preflightWarnings.Count)
+    Write-ShrinkLog -Level 'SUMMARY' -Message ("Execute summary: applied={0} skippedBatches={1} failed={2} skipFlags={3} preflight={4}" -f `
+        $AppliedBatches, $SkippedBatches, $Failed.Count, $skips.Count, $preflightWarnings.Count)
     foreach ($f in $Failed) {
         Write-ShrinkLog -Level 'ERROR' -Message ("Failed batch {0} ({1}): {2}" -f $f.Batch, $f.Object, $f.Error)
     }
@@ -1908,7 +1942,7 @@ if (-not $Execute) {
 
 if ($PSCmdlet.ShouldProcess("$Database on $SqlInstance", "Move objects to filegroup [$TargetFileGroup]")) {
     $n = 0
-    $movedBatches = 0
+    $appliedBatches = 0
     $skippedBatches = 0
     $failed = [System.Collections.Generic.List[object]]::new()
     $failedObjects = @{}
@@ -1920,8 +1954,7 @@ if ($PSCmdlet.ShouldProcess("$Database on $SqlInstance", "Move objects to filegr
         $objName = ''
         if ($i -lt $batchObjects.Count) { $objName = [string]$batchObjects[$i] }
 
-        if ($b -match '^\s*--') {   # comment-only marker batch
-            $skippedBatches++
+        if (Test-CommentOnlyBatch -Sql $b) {   # separator / header comments are not skipped DDL
             continue
         }
 
@@ -1934,7 +1967,7 @@ if ($PSCmdlet.ShouldProcess("$Database on $SqlInstance", "Move objects to filegr
         Write-Progress -Activity "Moving objects to [$TargetFileGroup]" -Status "Batch $n of $($batches.Count)" -PercentComplete (($n / $batches.Count) * 100)
         try {
             Invoke-Query -Sql $b -NonQuery
-            $movedBatches++
+            $appliedBatches++
             Write-ShrinkLog -Message ("OK batch {0}/{1} object={2}" -f $n, $batches.Count, $objName)
         }
         catch {
@@ -1952,12 +1985,12 @@ if ($PSCmdlet.ShouldProcess("$Database on $SqlInstance", "Move objects to filegr
         }
     }
     Write-Progress -Activity "Moving objects to [$TargetFileGroup]" -Completed
-    Write-ExecuteSummary -MovedBatches $movedBatches -SkippedBatches $skippedBatches -Failed $failed
+    Write-ExecuteSummary -AppliedBatches $appliedBatches -SkippedBatches $skippedBatches -Failed $failed
 
     if ($failFastError) { throw $failFastError }
     if ($failed.Count -eq 0) {
-        Write-Host "Done. Applied $movedBatches batch(es)." -ForegroundColor Green
-        Write-ShrinkLog -Message ("Done. Applied {0} batch(es)." -f $movedBatches)
+        Write-Host "Done. Applied $appliedBatches batch(es)." -ForegroundColor Green
+        Write-ShrinkLog -Message ("Done. Applied {0} batch(es)." -f $appliedBatches)
     }
     else {
         Write-Host "Completed with $($failed.Count) failed batch(es). Review the summary above." -ForegroundColor Yellow

@@ -67,7 +67,7 @@ These run after the script connects and (where sizing is required) after object 
 2. **Target filegroup free space vs largest object.** Using the same sizing data as `-ReportOnly`, the script compares current free space in `-TargetFileGroup` (or `-NewFileSizeMB` when the filegroup/file will be created) with the largest in-scope object. If free space is below that size it warns, notes whether autogrowth is enabled, and reports transaction-log free space / autogrowth. LOB moves briefly double-write; log backups should stay in place in FULL recovery.
 
 3. **Always On, replication, CDC, and Change Tracking.**
-   - Database-level AG membership: warns about log send / redo queue impact and synchronous-commit secondary latency during large rebuilds. Replica queue sizes are logged when `sys.dm_hadr_database_replica_states` is readable.
+   - Database-level AG membership: warns about log send / redo queue impact and synchronous-commit secondary latency during large rebuilds. Membership is detected from `sys.databases.group_database_id`; a standalone database on an AG-enabled instance is not warned. Replica queue sizes are logged when `sys.dm_hadr_database_replica_states` is readable. If the AG metadata query fails, the script warns because membership could not be confirmed.
    - Replication (`is_published` / `is_replicated` / `is_merge_published`): warns per table. **Replicated heaps are skipped** (temp clustered-index create/drop is unsafe). **LOB partition-scheme moves on replicated tables are skipped**; the in-row clustered rebuild still runs and LOB_DATA is left in place, with a clear skip reason.
    - CDC (`is_tracked_by_cdc`) and Change Tracking (`sys.change_tracking_tables`): warns per table about extra log / capture volume. These tables are not skipped.
 
@@ -109,7 +109,7 @@ For a heap leftover, `DROP_EXISTING` the `ZZ_MoveFG_CI_<object_id>` index onto t
 
 ## `-Execute` summary
 
-On `-Execute` the script always prints a structured summary in the same style as `-ReportOnly`: batches moved, skipped, and failed (with error details), plus the skip/flag list. Fail-fast is the default: the first error stops the run after the summary is printed. `-ContinueOnError` continues with the next object.
+On `-Execute` the script always prints a structured summary in the same style as `-ReportOnly`: batches applied (including prep `ADD FILEGROUP` / `ADD FILE` batches), skipped, and failed (with error details), plus the skip/flag list. Comment-only separator batches are ignored and are not counted as skipped. `Batches skipped` counts real SQL batches skipped after an earlier failure under `-ContinueOnError`. Fail-fast is the default: the first error stops the run after the summary is printed. `-ContinueOnError` continues with the next object.
 
 ## Tests
 
@@ -121,4 +121,4 @@ Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser   # if needed
 Invoke-Pester -Path .\move-database-objects\tests\shrinkDbObjects.Tests.ps1 -Output Detailed
 ```
 
-The suite dot-sources `shrinkDbObjects.ps1 -FunctionsOnly` and covers `Quote-Name`, `Get-SqlTypeSpec`, `Get-BoundaryLiteral`, `Get-IndexKeyBytes`, `Add-PreservedIndexOptions`, `Get-WithOptions`, `Get-ColumnstoreWithOptions`, `Get-PartitionSetupSql`, `Select-HeapKeyColumn`, `Test-AliasOrClrType`, and `Test-PartitionLegal`.
+The suite dot-sources `shrinkDbObjects.ps1 -FunctionsOnly` and covers `Quote-Name`, `Get-SqlTypeSpec`, `Get-BoundaryLiteral`, `Get-IndexKeyBytes`, `Add-PreservedIndexOptions`, `Get-WithOptions`, `Get-ColumnstoreWithOptions`, `Get-PartitionSetupSql`, `Select-HeapKeyColumn`, `Test-AliasOrClrType`, `Test-PartitionLegal`, `Test-AvailabilityGroupDatabase`, and `Test-CommentOnlyBatch`.
